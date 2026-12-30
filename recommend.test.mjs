@@ -110,7 +110,7 @@ test('ranks relevant titles, removes watched, duplicate and irrelevant ones, kee
   for(const {url,options} of calls){
     assert.ok(['https://v3-cinemeta.strem.io','https://cinemeta-catalogs.strem.io'].includes(new URL(url).origin));
     assert.ok(!url.includes(user));
-    assert.equal(options.redirect,'error');
+    assert.equal(options.redirect,'manual');
     assert.ok(options.signal instanceof AbortSignal);
   }
 });
@@ -149,4 +149,26 @@ test('empty result without usable metadata, neutral partial failure',async t=>{
   assert.equal(calls.length,1);
   await record();
   assert.deepEqual((await suggest()).map(m=>m.name),['Film 7']);
+});
+
+test('fallback uses metadata when all catalogs are unavailable, without suggesting the watched title',async t=>{
+  const {record,suggest}=setup(t,url=>{
+    if(!url.includes('/meta/'))return null;
+    const id=url.split('/').pop().split('.')[0];
+    return {meta:{id,type:'movie',name:'Example',genres:id===movie||id==='tt2543164'?['Drama']:['Comedy']}};
+  });
+  await record();
+  assert.deepEqual((await suggest()).map(r=>r.id),['tt2543164']);
+});
+test('only follows trusted catalog redirects without passing credentials',async t=>{
+  const {publicMetadata}=await import('./cinemeta.mjs');
+  const redirect=t.mock.method(globalThis,'fetch',async (url,options)=>{
+    assert.equal(options.headers,undefined);
+    if(url.includes('other'))return Response.redirect('https://www.strem.io.invalid/path',307);
+    if(url.includes('v3-cinemeta'))return Response.redirect('https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json',307);
+    return Response.json({metas:[]});
+  });
+  assert.equal(await publicMetadata('https://v3-cinemeta.strem.io/other'),null);
+  assert.deepEqual(await publicMetadata('https://v3-cinemeta.strem.io/catalog/movie/top.json'),{metas:[]});
+  assert.equal(redirect.mock.callCount(),3);
 });

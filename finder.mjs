@@ -1,3 +1,4 @@
+import {publicMetadata} from './cinemeta.mjs';
 // Additional search row. The installed title catalogs handle ordinary titles.
 // The index gives Cinemeta candidates, never results without a metadata check.
 const index = [
@@ -120,12 +121,8 @@ async function request(url,headers,end) {
   const controller = new AbortController()
   const timer = setTimeout(()=>controller.abort(),remaining)
   try {
-    let r=await fetch(url,{headers,signal:controller.signal,redirect:url.startsWith(cine+'/')?'manual':'error'})
-    if(r.status>=300 && r.status<400 && url.startsWith(cine+'/')){
-      const moved=new URL(r.headers.get('Location'),url)
-      if(!['https://cinemeta-catalogs.strem.io','https://v3-cinemeta.strem.io','https://cinemeta-live.strem.io','https://cinemeta-search.strem.io'].includes(moved.origin) || moved.username || moved.password) return null
-      r=await fetch(moved.href,{signal:controller.signal,redirect:'error'})
-    }
+    if(url.startsWith(cine+'/'))return await publicMetadata(url,{signal:controller.signal})
+    const r=await fetch(url,{headers,signal:controller.signal,redirect:'error'})
     if(!r.ok) return null
     return await r.json()
   } catch {return null}

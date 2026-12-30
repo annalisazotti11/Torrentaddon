@@ -2,7 +2,7 @@ import {invitations} from './invitations.mjs';
 import {findTitles} from './finder.mjs';
 import {recordViewing, suggestions, clearViewing} from './recommend.mjs';
 
-const version='1.0.0';
+const version='1.0.1';
 const types=['movie','series'];
 const safeHeaders={
   'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
@@ -36,7 +36,7 @@ function extras(raw){
 // Fixed deployment smoke check. No client input, credentials, personal KV or AI.
 async function demo(url) {
   const local=globalThis.caches?.default;
-  const key=url.origin+'/discovery/demo';
+  const key=url.origin+'/discovery/demo?v='+version;
   const cached=await local?.match(key);
   if(cached) return cached;
   const queries=['film di Nolan','Checco Zalone','iceberg ship'];
@@ -56,7 +56,7 @@ async function demo(url) {
 export async function discovery(request,env) {
   const url=new URL(request.url);
   const read=request.method==='GET';
-  if(read && url.pathname==='/discovery/demo' && !url.search)return demo(url);
+  if(read && url.pathname==='/discovery/demo' && (!url.search || url.search==='?v='+version))return demo(url);
   if(read && url.pathname==='/discovery/status')return response({version,service:'Scelti per te'});
   if(request.method==='OPTIONS')return response();
   if(!read && request.method!=='POST')return response({},405);

@@ -1,3 +1,4 @@
+import {publicMetadata} from './cinemeta.mjs';
 // One expiring KV key per profile and IMDb title. No playheads, raw events,
 // episode numbers, names or account credentials are persisted.
 const retainSeconds = 90 * 86400;
@@ -75,15 +76,11 @@ export async function clearViewing({env, profile}) {
   return entries.length;
 }
 
-// Only fixed Cinemeta endpoints. Calling the public catalog host directly
-// avoids following a redirect. Cache only public metadata, never a user's row.
 async function cinemeta(url) {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 2600);
   try {
-    const res = await fetch(url, {redirect:'error', signal:abort.signal,
-      cf:{cacheEverything:true, cacheTtlByStatus:{'200-299':21600,'400-599':0}}});
-    if (res.ok) return await res.json();
+    return await publicMetadata(url,{signal:abort.signal});
   } catch {
     // Drop an unavailable source. Other genre catalogs remain usable.
   } finally { clearTimeout(timer); }
@@ -159,7 +156,21 @@ export async function suggestions({env, profile, type}) {
   if (!favorite.length && !interests.cast.size && !interests.directors.size) return [];
   if (favorite.length<2) favorite.push(null);
   const catalogs = await Promise.all(favorite.map(g=>cinemeta(
-    'https://cinemeta-catalogs.strem.io/top/catalog/'+type+'/top'+(g?'/genre='+encodeURIComponent(g):'')+'.json')));
+    'https://v3-cinemeta.strem.io/catalog/'+type+'/top'+(g?'/genre='+encodeURIComponent(g):'')+'.json')));
+  if (!catalogs.some(row=>row?.metas?.length)) {
+    // Match actual genre and credits even when the filtered catalog is down.
+    const popular=await cinemeta('https://v3-cinemeta.strem.io/catalog/'+type+'/top.json');
+    if(popular?.metas?.length)catalogs.push(popular);
+    else {
+      const pool=type==='movie'?['1375666','2543164','3659388','0109830','0133093','0110357']:
+        ['4574334','1475582','0411008','3230854','0141842','0944947'];
+      const related=await Promise.all(pool.filter(id=>!seen.has('tt'+id)).map(async id=>{
+        const data=await cinemeta('https://v3-cinemeta.strem.io/meta/'+type+'/tt'+id+'.json');
+        return data?.meta?.id==='tt'+id?data.meta:null;
+      }));
+      catalogs.push({metas:related.filter(Boolean)});
+    }
+  }
   const ranked = new Map();
   for (const [page, data] of catalogs.entries()) {
     if (!Array.isArray(data?.metas)) continue;
