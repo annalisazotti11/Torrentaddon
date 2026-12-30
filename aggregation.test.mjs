@@ -39,3 +39,40 @@ test('prefer the Worker secret, allow legacy config only as fallback and fail cl
  assert.equal(await status('primary',{}),503);
  assert.equal(await status('primary2',both),404);
 });
+test('language hints ignore titles and explicit subtitle markers',()=>{
+ const tags=label=>aggregate([row(1,label)],movie)[0].tags;
+ for(const v of ['SUB ITA','ITA.SUBS','Sottotitoli Italiani','sub italiano','Italian subtitles'])assert.equal(tags(v),'audio non verificato',v);
+ assert.equal(tags('ENG SUB ITA'),'ENG?');
+ assert.equal(tags('ITA SUB ENG'),'ITA?');
+ assert.equal(tags('ITA_ENG'),'ITA?+ENG?');
+ const target={type:'movie',year:2003,aliases:['The Italian Job']};
+ assert.equal(aggregate([row(2,'',{title:'The Italian Job 2003 ENG'})],target)[0].tags,'ENG?');
+ const results=aggregate([row(1,'2160p REMUX FRA'),row(2,'1080p ENG SUB ITA'),row(3,'720p ITA')],movie,{RESULT_LIMIT:2});
+ assert.ok(results.some(x=>x.title.endsWith('720p ITA')));
+});
+test('underscores and codecs keep the right episode, date cannot override another episode',()=>{
+ const t={type:'series',aliases:['Blue Green'],season:1,episode:1,airedDate:'2024-06-25'};
+ const check=code=>verifyRelease({title:'Blue_Green_'+code},t);
+ for(const code of ['S01E01_ITA','1x01_ITA','S01E01.x265','S01E01-1080p','S01E01_2024_06_25'])assert.ok(check(code),code);
+ for(const code of ['S01E02_ITA.2024.06.25','S02E02_2024.06.25','S01E01.E02','S01E01E02_2024.06.25','1x01-02','S01E01_Complete','S01E01_sample'])assert.equal(check(code),null,code);
+ assert.ok(check('2024.06.25'));
+ assert.equal(verifyRelease({title:'Blue Green 2024.06.25'},{...t,sharedAirDate:true}),null);
+ assert.ok(verifyRelease({title:'Blue Green S01E01'},{...t,sharedAirDate:true}));
+});
+test('a same-day release of multiple episodes requires an episode number end to end',async()=>{
+ const original=globalThis.fetch;
+ globalThis.fetch=async url=>{
+   if(String(url).includes('v3-cinemeta'))return Response.json({meta:{name:'Blue Green',videos:[1,2].map(episode=>({season:1,episode,released:'2024-06-25T02:00:00Z'}))}});
+   if(String(url).includes('api.knaben.org'))return Response.json({hits:[
+    {title:'Blue Green 2024.06.25',hash:'a'.repeat(40)},
+    {title:'Blue Green S01E01_ITA',hash:'b'.repeat(40)}
+   ]});
+   return Response.json({});
+ };
+ try{
+   const response=await worker.fetch(new Request('https://example.test/test/stream/series/tt1234567:1:1.json'),{DEEPSEARCH_TOKEN:'test',ENABLE_KNABEN:'true',MAX_QUERIES:'1'});
+   const {streams}=await response.json();
+   assert.deepEqual(streams.map(s=>s.infoHash),['b'.repeat(40)]);
+   assert.match(streams[0].description,/ITA\?/);
+ }finally{globalThis.fetch=original;}
+});

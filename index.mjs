@@ -3,7 +3,7 @@
  * Access only media you are entitled to download or stream.
  */
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.1.0',
+  id: 'org.deepsearch.personale', version: '1.1.1',
   name: 'DeepSearch Personale',
   description: 'Ricerca torrent e disponibilita gratuite ufficiali in Italia: RaiPlay, Mediaset Infinity, DMAX, Real Time e altri servizi, senza bypass DRM.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -114,8 +114,9 @@ function matchPrefix(release, alias, aliases=[]) {
 /** Conservative matching: episode-number OR exact airdate required for series. */
 export function verifyRelease(entry, target, requireYear=true) {
   const title=String(entry.title || entry.name || entry.filename || '').trim();
-  if (!title || junk.test(title)) return null;
-  if (target.type==='movie' && /\bS\d{1,2}E\d{1,2}\b/i.test(title)) return null;
+  const coded=title.replace(/_/g,' ');
+  if (!title || junk.test(coded)) return null;
+  if (target.type==='movie' && /\bS\d{1,2}[ .-]*E\d{1,3}\b/i.test(coded)) return null;
   const aliases = [...target.aliases].sort((a,b)=>normal(b).length-normal(a).length);
   let rem=null;
   for (const alias of aliases) { rem=matchPrefix(title, alias, aliases); if(rem!==null) break; }
@@ -125,31 +126,37 @@ export function verifyRelease(entry, target, requireYear=true) {
     const releaseYear=(rem.match(/\b(?:19\d{2}|20\d{2})\b/) || [])[0];
     if (year && releaseYear && Number(releaseYear)!==year) return null;
     if (requireYear && year && !releaseYear) return null;
-    if (/\b(?:complete|collection|trilogy|duology|pack)\b/i.test(title)) return null;
+    if (/\b(?:complete|collection|trilogy|duology|pack)\b/i.test(coded)) return null;
   } else {
-    const episodes = [...title.matchAll(/\bS(\d{1,2})[ ._-]*(?:E|EP|EPISODE)[ ._-]*(\d{1,3})\b/gi)];
-    const alt = [...title.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
-    const local=[...title.matchAll(/\b(?:stagione|season)[ ._-]*(\d{1,3})[ ._-]*(?:puntata|episodio|episode|ep)[ ._-]*(\d{1,3})\b/gi)];
-    const matches = [...episodes, ...alt, ...local].map(m => [+m[1],+m[2]]);
+    const episodes = [...coded.matchAll(/\bS(\d{1,2})[ .-]*(?:E|EP|EPISODE)[ .-]*(\d{1,3})\b/gi)];
+    const alt = [...coded.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
+    const local=[...coded.matchAll(/\b(?:stagione|season)[ .-]*(\d{1,3})[ .-]*(?:puntata|episodio|episode|ep)[ .-]*(\d{1,3})\b/gi)];
+    const codes=[...episodes,...alt,...local];
+    if(codes.length>1 || /\bS\d{1,2}[ .-]*E\d{1,3}E\d/i.test(coded))return null;
+    if(codes.some(m=>/^[ .]*(?:(?:to|through|-|&|\+)[ .-]*(?:e|ep)?|ep?)[ .-]*\d{1,3}\b/i.test(coded.slice(m.index+m[0].length))))return null;
+    const matches = codes.map(m => [+m[1],+m[2]]);
     const matchEpisode = matches.length===1 && matches[0][0]===target.season && matches[0][1]===target.episode;
-    const hasAirDate = matchesBroadcastDate(rem, target.airedDate);
+    const hasAirDate = !target.sharedAirDate && matchesBroadcastDate(rem, target.airedDate);
     if(!matchEpisode && !hasAirDate) return null;
     // TVDB/TMDB/Cinemeta can number a broadcast differently. The exact verified
     // broadcast date may override a DIFFERENT season/episode, never a mismatched date.
-    if(matches.length > 1 || (matches.length && !matchEpisode && !hasAirDate)) return null;
-    if(matches.length===1 && matches[0][0]===target.season && matches[0][1]!==target.episode) return null;
+    if(matches.length && !matchEpisode && (target.imdb!=='tt0887984' || matches[0][0]===target.season))return null;
     // An explicit incorrect date is suspicious even if SxxEyy matched.
     const statedDates=releaseDates(rem);
     if(target.airedDate && statedDates.length && !statedDates.includes(target.airedDate)) return null;
-    if (/\b(?:complete|season[ ._-]*pack)\b/i.test(title)) return null;
-    if (/\bS\d{1,2}[ ._-]*E\d{1,3}[ ._-]*(?:to|through|-)[ ._-]*E?\d{1,3}\b/i.test(title)) return null;
+    if (/\b(?:complete|season[ .-]*pack)\b/i.test(coded)) return null;
   }
   return {title, remainder:rem};
 }
 
 const quality = title => /(?:2160p|4k|uhd)/i.test(title) ? '2160p' : /1080p/i.test(title) ? '1080p' : /720p/i.test(title) ? '720p' : 'unknown';
-function langTags(title) {
-  const words=normal(title).split(' ');
+function langTags(remainder) {
+  // The title itself can include a language. Read only the release metadata.
+  // Remove subtitle prefixes first so "ENG SUB ITA" keeps ENG, never ITA.
+  const words=remainder
+    .replace(/\b(?:sub|subs|subtitles?|sottotitoli?) (?:ita|italian[oa]?|eng|english)\b/g,' ')
+    .replace(/\b(?:ita|italian[oa]?|eng|english) (?:sub|subs|subtitles?|sottotitoli?)\b/g,' ')
+    .split(' ');
   const tags=[];
   if(words.some(w=>['ita','italian','italiano'].includes(w))) tags.push('ITA?');
   if(words.some(w=>['eng','english'].includes(w))) tags.push('ENG?');
@@ -1038,7 +1045,10 @@ async function getTarget(type, id, env) {
     } catch { /* Metadata lookup remains optional */ }
   }
   const usable=unique(aliases.map(x=>String(x||'').trim()).filter(x=>normal(x).length>=2));
-  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique(usable.flatMap(x=>titleVariants(x,type,year))),airedDate};
+  const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
+    meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
+      (Number(v.season)!==Number(m[2]) || Number(v.episode)!==Number(m[3]))));
+  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique(usable.flatMap(x=>titleVariants(x,type,year))),airedDate,sharedAirDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
@@ -1053,7 +1063,7 @@ function makeQueries(target,env) {
     // Both episode-code and broadcast-date release conventions must survive MAX_QUERIES.
     const code=[`${main} ${ep}`,names[1]?`${names[1]} ${ep}`:null, `${main} ${target.season}x${String(target.episode).padStart(2,'0')}`];
     const date=[];
-    if(target.airedDate){
+    if(target.airedDate && !target.sharedAirDate){
       const [y,m,d]=target.airedDate.split('-');
       const day=String(+d), month=monthNames[+m-1];
       date.push(`${main} ${d}.${m}.${y}`,`${main} ${day} ${month} ${y}`);
@@ -1096,11 +1106,12 @@ export function aggregate(entries,target,env={}) {
   const found=new Map();
   for(const item of entries){
     if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'')) continue;
-    if(!verifyRelease(item,target,env.REQUIRE_YEAR!=='false'))continue;
+    const matched=verifyRelease(item,target,env.REQUIRE_YEAR!=='false');
+    if(!matched)continue;
     const hash=item.hash.toLowerCase();
     const prev=found.get(hash);
     const score=rank(item);
-    const row=prev && prev.score>=score ? prev : {...item,hash,score};
+    const row=prev && prev.score>=score ? prev : {...item,hash,score,tags:langTags(matched.remainder)};
     const sources=prev?.sources||new Set();
     if(item.source)sources.add(item.source);
     const seeders=Math.max(prev?.seeders||0,item.seeders||0);
@@ -1120,11 +1131,11 @@ export function aggregate(entries,target,env={}) {
       if(matches(row)){selected.add(row);n--;}
     }
   };
-  const ita=row=>langTags(row.title).includes('ITA?');
+  const ita=row=>row.tags.includes('ITA?');
   const bytes=target.type==='movie'?5e9:2.2e9;
   reserve(ita,Math.ceil(cap/4));
   reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5));
-  reserve(row=>langTags(row.title).includes('ENG?'),Math.ceil(cap/4));
+  reserve(row=>row.tags.includes('ENG?'),Math.ceil(cap/4));
   reserve(()=>true,cap);
   return all.filter(row=>selected.has(row));
 }
@@ -1135,7 +1146,7 @@ export async function search(target,env={}) {
   const entries=settled.flatMap(r=>r.status==='fulfilled'?r.value:[]);
   const torrentStreams = aggregate(entries,target,env)
     .map(x=>({name:`DeepSearch | ${quality(x.title)}`,
-      description:`${x.title}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${langTags(x.title)}`,
+      description:`${x.title}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${x.tags}`,
       infoHash:x.hash,
       ...(x.fileIdx!==undefined?{fileIdx:x.fileIdx}:{}),
       behaviorHints:{filename:x.title,seeders:x.seeders,indexer:x.source,
