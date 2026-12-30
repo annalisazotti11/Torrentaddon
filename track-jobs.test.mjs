@@ -124,3 +124,23 @@ test('community lookup failures leave available file tags intact',async t=>{
   assert.equal(after.headers.get('x-deepsearch-background'),'done/unavailable');
   assert.equal(after.headers.get('x-deepsearch-tracks'),'verified-1');
 });
+test('the 160th candidate survives both queue groups and the cached update',async t=>{
+  const batch=Array.from({length:160},(_,i)=>({hash:(i+101).toString(16).padStart(40,'0'),public:true}));
+  const last={...items[1],hash:batch[159].hash};
+  const {config,jobs,run}=fixture(t,[[last]]);
+  const {createJob}=await import('./track-jobs.mjs');
+  const job=createJob('series','tt1234567:1:1',batch,[],{hits:new Map(),recent:[]});
+  assert.equal(job.rows.length,80);
+  assert.equal(job.tail.length,80);
+  await config.TRACK_JOBS.send(job);
+  await run();
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0][0].rows.length,80);
+  await run();
+  const cached=await loadTracks(config,'series','tt1234567:1:1');
+  assert.equal(cached.state,'done/off');
+  assert.equal(cached.hits.get(last.hash).origin,'file');
+  assert.equal(cached.recent.length,160);
+  assert.equal(createJob('series','tt1234567:1:1',batch,[],cached),null);
+  assert.equal(jobs.length,0);
+});

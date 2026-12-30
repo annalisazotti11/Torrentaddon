@@ -179,3 +179,11 @@ test('internal-only stream requests cannot reuse external links cached in mixed 
    else globalThis.caches=original;
  }
 });
+test('the expanded search preserves more than 80 unique matches while keeping the exact episode',()=>{
+ const rows=Array.from({length:180},(_,i)=>row(1000+i,'1080p ENG'));
+ assert.equal(aggregate(rows,movie,{RESULT_LIMIT:160}).length,160);
+ const t={type:'series',aliases:titleVariants('Blue & Green','series'),season:1,episode:3};
+ assert.ok(t.aliases.includes('Blue and Green'));
+ assert.ok(verifyRelease({title:'Blue und Green S01E03'},t));
+ assert.equal(verifyRelease({title:'Blue und Green S01E04'},t),null);
+});

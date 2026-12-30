@@ -2,10 +2,11 @@
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
+import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.4.0',
+  id: 'org.deepsearch.personale', version: '1.4.1',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -197,8 +198,7 @@ async function getJSON(url, opts={}) {
   const {timeoutMs, ...fetchOptions}=opts;
   const timer=setTimeout(()=>ctrl.abort(), Math.max(1000,Math.min(11000,Number(timeoutMs||4500))));
   try {
-    const res=await fetch(url, {...fetchOptions, signal:ctrl.signal, headers:{'Accept':'application/json',...(fetchOptions.headers||{})}});
-    if(!res.ok) throw Error('HTTP '+res.status);
+    const res=await providerFetch(url, {...fetchOptions, signal:ctrl.signal, headers:{'Accept':'application/json',...(fetchOptions.headers||{})}});
     return await res.json();
   } finally { clearTimeout(timer); }
 }
@@ -290,8 +290,7 @@ export function parseTorznab(xml,source='Torznab'){
 }
 async function getXML(url,headers={}){
   const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),4500);
-  try {const response=await fetch(url,{signal:ctrl.signal,headers:{'Accept':'application/xml, application/rss+xml, text/xml',...headers}});
-    if(!response.ok)throw Error('HTTP '+response.status);
+  try {const response=await providerFetch(url,{signal:ctrl.signal,headers:{'Accept':'application/xml, application/rss+xml, text/xml',...headers}});
     const xml=await response.text(); if(xml.length>2_000_000) throw Error('RSS too large'); return xml;
   }finally{clearTimeout(timer);}
 }
@@ -439,8 +438,7 @@ export function parseUIndexHTML(html){
 async function getHTML(url){
   const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),4500);
   try{
-    const res=await fetch(url,{signal:ctrl.signal,headers:{'Accept':'text/html'}});
-    if(!res.ok)throw Error('HTTP '+res.status);
+    const res=await providerFetch(url,{signal:ctrl.signal,headers:{'Accept':'text/html'}});
     const body=await res.text();if(body.length>1_500_000)throw Error('HTML too large');
     if(/cf-chl|challenge-platform|just a moment\s*<\/title>|captcha verification/i.test(body))
       throw Error('Browser verification required: inaccessible from Cloudflare Worker');
@@ -943,7 +941,11 @@ function searchPlan(target,env){
     checks.push({query:focused[0],source:'JSON: '+String(feed.name||'custom').slice(0,40),run:()=>searchCustomJSON(focused[0],feed)});
   // Prioritize personally configured indexers over generic broad searches.
   const priority=checks.filter(x=>x.source==='Jackett/Prowlarr ALL'||x.source.startsWith('Torznab: ')||x.source.startsWith('JSON: '));
-  const generic=checks.filter(x=>!priority.includes(x));
+  // Start the high-yield title and IMDb lookups before slow HTML-only adapters.
+  // Stable sort preserves which query runs first within each provider.
+  const early=new Set(['EZTV Alternate','EZTV','YTS','YTS Official','Knaben','Torlock','TSP Multi-Indexer']);
+  const generic=checks.filter(x=>!priority.includes(x))
+    .sort((a,b)=>Number(early.has(b.source))-Number(early.has(a.source)));
   // Prevent excessive upstream calls on an otherwise unbounded multi-index setup.
   return {queries,checks:[...priority,...generic].slice(0,Math.max(12,Math.min(90,Number(env.MAX_PROVIDER_REQUESTS||44))))};
 }
@@ -1062,7 +1064,7 @@ async function getTarget(type, id, env) {
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
-  const names=unique(target.aliases).slice(0,4);
+  const names=unique(target.aliases).slice(0,5);
   const main=names[0];
   const queries=[];
   if(target.type==='movie') {
@@ -1104,7 +1106,7 @@ function selectBroadQueries(target,queries,limit){
 export function titleVariants(name,type,year) {
   const values = [name];
   if (/\s*&\s*/.test(name)) {
-    for (const join of [' ', ' e ']) values.push(name.replace(/\s*&\s*/g,join));
+    for (const join of [' ', ' e ', ' and ', ' und ']) values.push(name.replace(/\s*&\s*/g,join));
   }
   if (type==='movie' && year) {
     const roman=['','','II','III','IV','V','VI','VII','VIII','IX','X'];
@@ -1139,7 +1141,7 @@ export function aggregate(entries,target,env={}) {
     merged.score=rank(merged);
     found.set(hash,merged);
   }
-  const cap=Math.min(80,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
+  const cap=Math.min(160,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
   const all=[...found.values()].sort((a,b)=>b.score-a.score);
   if(all.length<=cap)return all;
   // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
@@ -1228,6 +1230,12 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
     : [...specific.map(stripInternal),...torrentStreams,...broad.map(stripInternal)];
 }
 
+function safeDiagnostic(error){
+  if(error?.name==='AbortError')return 'timeout';
+  const msg=String(error?.message||'');
+  return /^HTTP [0-9]{3}$/.test(msg)?msg:'provider unavailable';
+}
+
 /** Protected diagnostics: explain where a zero-result search breaks without exposing keys or hashes. */
 export async function diagnose(type, id, env={}) {
   let target;
@@ -1235,7 +1243,7 @@ export async function diagnose(type, id, env={}) {
     target=await getTarget(type,id,env);
     if (!target) return {ok:false,stage:'metadata',message:'Invalid ID or no metadata returned'};
   } catch (error) {
-    return {ok:false,stage:'metadata',message:String(error?.message || error)};
+    return {ok:false,stage:'metadata',message:safeDiagnostic(error)};
   }
   const {queries,checks}=searchPlan(target,env);
   const outcomes=await Promise.all(checks.map(async ({query,source,run})=>{
@@ -1245,7 +1253,7 @@ export async function diagnose(type, id, env={}) {
       return {query,source,received:entries.length,accepted:accepted.length,
         exampleTitles:entries.slice(0,2).map(x=>x.title)};
     } catch (error) {
-      return {query,source,error:String(error?.message || error)};
+      return {query,source,error:safeDiagnostic(error)};
     }
   }));
   return {ok:true,metadata:{title:target.aliases[0],year:target.year??null,type,airDate:target.airedDate??null,

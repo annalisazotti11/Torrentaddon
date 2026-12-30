@@ -48,7 +48,7 @@ export async function loadTracks(env,type,id){
   }catch{return empty;}
 }
 export function createJob(type,id,candidates,streams,saved){
-  const rows=candidates?.filter(validRow).slice(0,80);
+  const rows=candidates?.filter(validRow).slice(0,160);
   if(!rows?.length)return null;
   const initial=streams.filter(s=>s.behaviorHints?.deepSearchTrackSource==='file')
     .map(s=>record({hash:s.infoHash,fileIdx:s.fileIdx},s.behaviorHints.deepSearchTracks,'file'));
@@ -57,7 +57,7 @@ export function createJob(type,id,candidates,streams,saved){
     return old?.origin==='file'&&old.fileIdx===r.fileIdx||saved.recent.includes(r.hash);
   });
   if(complete&&!initial.length)return null;
-  return {type,id,rows,initial};
+  return {type,id,rows:rows.slice(0,80),tail:rows.slice(80),initial};
 }
 
 // Only consider public indexer hashes that passed the local membership check.
@@ -101,7 +101,8 @@ export async function community(rows,match,signal,filter=heldKeys){
 export async function processJob(job,env,getTarget,verifyRelease){
   if(!background(env)||!['movie','series'].includes(job?.type)||!/^tt\d{6,12}(?::\d{1,4}:\d{1,5})?$/.test(job.id)||
      !Array.isArray(job.rows)||!job.rows.length||job.rows.length>80||!job.rows.every(validRow))return;
-  const {type,id,rows,offset=0}=job;
+  const {type,id,rows,offset=0,tail=[]}=job;
+  if(!Array.isArray(tail)||tail.length>80||!tail.every(validRow))return;
   if(!Number.isSafeInteger(offset)||offset<0||offset%1000!==0)return;
   const [saved,target]=await Promise.all([loadTracks(env,type,id),getTarget(type,id,env)]);
   if(!target)throw new Error('metadata unavailable');
@@ -148,14 +149,22 @@ export async function processJob(job,env,getTarget,verifyRelease){
     else if(unseen.length&&validHash(marker)&&marker!==job.previous)next=[unseen,offset+1000,marker];
     else if(unseen.length)partial=true;
   }finally{clearTimeout(timer);}
-  const recent=job.recent||rows.map(r=>r.hash);
+  const recent=job.recent||rows.concat(tail).map(r=>r.hash);
+  // A second public lookup has its own request and CPU budget. Keep the two
+  // groups sequential so writes to this title cannot race each other.
+  const more=!!(next.length||tail.length);
+  const overall=job.firstState==='unavailable'||state==='unavailable'?'unavailable':
+    job.firstState==='ok'||state==='ok'?'ok':job.firstState==='empty'||state==='empty'?'empty':'off';
   const records=[...hits.values()].sort((a,b)=>Number(recent.includes(b.hash))-Number(recent.includes(a.hash))||b.until-a.until).slice(0,160);
-  const update={time:Date.now(),state:(next.length?'working':partial?'partial':'done')+'/'+state,
-    recent:next.length||partial||state==='unavailable'?[]:recent,hits:records};
+  const update={time:Date.now(),state:(more?'working':partial?'partial':'done')+'/'+overall,
+    recent:more||partial||overall==='unavailable'?[]:recent,hits:records};
   if(next.length){
     const [todo,start,previous]=next;
     await env.TRACK_JOBS.send({type,id,rows:todo,initial:records,offset:start,previous,
-      recent,communityState:state,partial},{delaySeconds:5});
+      recent,communityState:state,firstState:job.firstState,tail,partial},{delaySeconds:5});
+  }else if(tail.length){
+    await env.TRACK_JOBS.send({type,id,rows:tail,initial:records,recent,
+      firstState:state,partial},{delaySeconds:5});
   }
   await env.TRACK_CACHE.put(await storageKey(type,id),JSON.stringify(update),{expirationTtl:records.length?2592000:900});
 }
