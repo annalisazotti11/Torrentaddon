@@ -76,7 +76,7 @@ test('a same-day release of multiple episodes requires an episode number end to 
  }finally{globalThis.fetch=original;}
 });
 
-const isolated={OFFICIAL_IN_STREAMS:'false',DEEPSEARCH_TOKEN:'test',MAX_QUERIES:'5',
+const isolated={ENABLE_CAULDRON_IT:'false',OFFICIAL_IN_STREAMS:'false',DEEPSEARCH_TOKEN:'test',MAX_QUERIES:'5',
  ...Object.fromEntries(['KNABEN','EZTV','YTS','TORLOCK','APIBAY','TORRENTSCSV','TORRENTPROJECT','NYAA',
   'UINDEX','MAGNETZ','BT4G','RARBG','RARBG_SEARCH','BITTORRENTED','LIMETORRENTS','BTDIG','SOLIDTORRENTS']
    .map(id=>['ENABLE_'+id,'false']))

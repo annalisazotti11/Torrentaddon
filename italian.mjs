@@ -1,0 +1,135 @@
+// Metadata only, for authorised media. No debrid credentials or user settings.
+// The Worker still verifies each title, inspects tracks and deduplicates results.
+const config = btoa(JSON.stringify({providers: [], preferred_languages: ['italian']}))
+  .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+const base = 'https://cauldron.forthewizards.uk/' + config + '/stream/';
+const maxBytes = 1024 * 1024;
+const italian = /^(?:ita|italian|italiano)$/;
+const subtitle = /^(?:sub.*|sottotitol.*|captions?|cc|forced|hardsubs?|softsubs?|vos?ita)$/;
+const pack = /(?:📦|\b(?:packs?|box[ .-]*set|complete\w*|complet[aoie]|collection|collezione|cofanetto|stagioni|seasons|saga|duolog\w*|trilog\w*|quadrilog\w*|anthology|raccolta|multi[ .-]*episode)\b)/i;
+const invalidFile = /\.(?:srt|vtt|ass|sub$|idx|nfo|txt|pdf|zip|7z|rar|r\d\d|iso|exe|bat|cmd|msi|lnk|url|js|mp3|flac|m4a|torrent)\b/i;
+const episode = /\b(?:s(\d{1,2})\s*(?:e|ep|episode|episodio)\s*(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:season|stagione)\s+(\d{1,2})\s+(?:ep|episode|episodio|puntata)\s+(\d{1,3}))\b/gi;
+
+function mediaId(target) {
+  if (typeof target?.imdb !== 'string' || !/^tt\d{6,12}$/.test(target.imdb)
+      || !Array.isArray(target.aliases) || !target.aliases.length) return null;
+  if (target.type === 'movie' && Number.isInteger(target.year)
+      && target.year >= 1900 && target.year <= 2099) return target.imdb;
+  if (target.type === 'series' && Number.isInteger(target.season)
+      && target.season >= 0 && target.season <= 99 && Number.isInteger(target.episode)
+      && target.episode >= 1 && target.episode <= 999)
+    return target.imdb + ':' + target.season + ':' + target.episode;
+  return null;
+}
+
+// Only the release suffix counts. An Italian title, a language flag on the
+// indexer, MULTI, and "ENG SUB ITA" are not declarations of Italian audio.
+function declaresItalian(suffix) {
+  const words = suffix.split(' ');
+  let inSubs = false;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (subtitle.test(word)) inSubs = true;
+    if (/^(?:audio|dub|dubbed|doppiato)$/.test(word)) inSubs = false;
+    if (!italian.test(word) || inSubs || /^(?:no|non|senza|not|escluso)$/.test(words[i-1] || '')) continue;
+    let j = i + 1;
+    while (/^(?:ita|eng|english|italian|italiano|deu|ger|fra|spa)$/.test(words[j] || '')) j++;
+    if (!subtitle.test(words[j] || '')) return true;
+  }
+  return false;
+}
+
+function matchesTarget(suffix, target) {
+  if (!suffix || !declaresItalian(suffix) || pack.test(suffix)) return false;
+  const years = suffix.match(/\b(?:19|20)\d{2}\b/g) || [];
+  const codes = [...suffix.matchAll(episode)];
+  if (target.type === 'movie')
+    return !codes.length && !/\b(?:s\d{1,2}|stagione|season|episodio|episode)\b/.test(suffix)
+      && years.length === 1 && Number(years[0]) === target.year;
+  if (codes.length !== 1 || years.some(y => Number(y) !== target.year && y !== target.airedDate?.slice(0,4))) return false;
+  const m = codes[0];
+  if (Number(m[1] || m[3] || m[5]) !== target.season
+      || Number(m[2] || m[4] || m[6]) !== target.episode) return false;
+  const tail = suffix.slice(m.index + m[0].length).trim();
+  // Normalised dots, dashes and '+' all become spaces in verifyRelease.
+  return !/^(?:(?:to|through|a|al|e|ep|x|episodio|episode)\s*)?\d{1,3}\b/.test(tail)
+    && !/\b(?:s\d{1,2}|e\d{1,3}|ep\d{1,3}|stagione|season|episodi|episodes)\b/.test(tail);
+}
+
+function readRow(row, target, verifyRelease) {
+  if (!row || typeof row.infoHash !== 'string' || !/^[a-f0-9]{40}$/i.test(row.infoHash)
+      || /^0+$/.test(row.infoHash) || typeof row.name !== 'string' || row.name.length > 200
+      || !/\bCauldron\b.*\bP2P$/i.test(row.name) || pack.test(row.name)
+      || row.url != null || row.externalUrl != null || row.ytId != null
+      || row.fileIdx !== undefined && row.fileIdx !== 0) return null;
+  const raw = row.title ?? row.description;
+  if (typeof raw !== 'string' || raw.length > 1024 || pack.test(raw.replace(/_/g, ' '))
+      || row.description != null && row.description !== raw) return null;
+  const [first, ...fields] = raw.split(/\r?\n/);
+  const title = first.trim();
+  const hints = row.behaviorHints || {};
+  if (!title || title.length > 384 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\\/]|magnet:|https?:|www\./iu.test(title)
+      || invalidFile.test(title) || hints.filename != null && hints.filename !== title
+      || fields.some(line => !/^(?:Quality: [^\r\n]{1,60}|Seeds: \d{1,8}|Size: \d{1,5}(?:\.\d{1,2})? [GM]B)$/.test(line))) return null;
+  const matched = verifyRelease({title}, target, true);
+  if (!matched || !matchesTarget(matched.remainder, target)) return null;
+  // Cauldron writes binary units as "GB" and "MB" in its display field.
+  const sizes = fields.filter(line => line.startsWith('Size: '));
+  if (sizes.length !== 1) return null;
+  const [, amount, unit] = sizes[0].split(' ');
+  const size = Math.round(Number(amount) * 1024 ** (unit === 'GB' ? 3 : 2));
+  if (!Number.isSafeInteger(size) || size <= 0) return null;
+  const n = hints.seeders ?? Number(fields.find(line => line.startsWith('Seeds: '))?.slice(7));
+  const seeders = Number.isSafeInteger(n) && n >= 0 && n <= 1e6 ? n : 0;
+  return {title, hash:row.infoHash.toLowerCase(), size, seeders, source:'Cauldron IT',
+    ...(row.fileIdx === 0 ? {fileIdx:0} : {})};
+}
+
+export function parseCauldronIT(payload, target, verifyRelease) {
+  if (!mediaId(target) || !Array.isArray(payload?.streams)) return [];
+  const rows = new Map();
+  for (const stream of payload.streams.slice(0, 250)) {
+    const row = readRow(stream, target, verifyRelease);
+    if (!row) continue;
+    if (!rows.has(row.hash)) rows.set(row.hash, row);
+    else if (rows.get(row.hash)?.title !== row.title) rows.set(row.hash, null);
+  }
+  return [...rows.values()].filter(Boolean);
+}
+
+async function boundedJSON(response) {
+  if (!response.ok || response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')
+      || Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel();
+    return null;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let bytes = 0, text = '';
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      text += decoder.decode(value, {stream:true});
+    }
+  } finally { reader.releaseLock(); }
+}
+
+export async function searchCauldronIT(target, providerFetch, verifyRelease) {
+  const id = mediaId(target);
+  if (!id) return [];
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5200);
+  try {
+    const response = await providerFetch(base + target.type + '/' + id + '.json', {
+      headers:{Accept:'application/json'}, redirect:'error', signal:ctrl.signal
+    });
+    return parseCauldronIT(await boundedJSON(response), target, verifyRelease);
+  } finally { clearTimeout(timer); }
+}

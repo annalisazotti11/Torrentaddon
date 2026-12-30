@@ -3,11 +3,13 @@
  * Access only media you are entitled to download or stream.
  */
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
+import {searchCauldronIT} from './italian.mjs';
+import {discovery} from './discovery.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.5.2',
+  id: 'org.deepsearch.personale', version: '1.6.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -684,6 +686,7 @@ async function searchRarbgText(q){
  * No cookies, captchas, browser bypass, scripts or guessed torrent hashes.
  */
 const publicSourceStatus=Object.freeze([
+  ['Cauldron IT','ENABLE_CAULDRON_IT','json'],
   ['Knaben','ENABLE_KNABEN','json'],['EZTV','ENABLE_EZTV','json'],
   ['YTS','ENABLE_YTS','json'],['TheRarBg','ENABLE_RARBG','json'],
   ['Torlock','ENABLE_TORLOCK','torznab'],['BitSearch API','ENABLE_BITSEARCH','json'],
@@ -878,6 +881,7 @@ async function searchCustomJSON(q,feed){
 function searchPlan(target,env){
   const queries=makeQueries(target,env);
   const checks=[];
+  if(env.ENABLE_CAULDRON_IT!=='false') checks.push({query:target.imdb,source:'Cauldron IT',run:()=>searchCauldronIT(target,providerFetch,verifyRelease)});
   // Four complementary torrent indexes; TorBox/TSP remain dormant without keys.
   // Search at most one or two query variants per provider to avoid 429 errors.
   const focused=selectBroadQueries(target,queries,2);
@@ -944,7 +948,7 @@ function searchPlan(target,env){
   const priority=checks.filter(x=>x.source==='Jackett/Prowlarr ALL'||x.source.startsWith('Torznab: ')||x.source.startsWith('JSON: '));
   // Start the high-yield title and IMDb lookups before slow HTML-only adapters.
   // Stable sort preserves which query runs first within each provider.
-  const early=new Set(['EZTV Alternate','EZTV','YTS','YTS Official','Knaben','Torlock','TSP Multi-Indexer']);
+  const early=new Set(['Cauldron IT','EZTV Alternate','EZTV','YTS','YTS Official','Knaben','Torlock','TSP Multi-Indexer']);
   const generic=checks.filter(x=>!priority.includes(x))
     .sort((a,b)=>Number(early.has(b.source))-Number(early.has(a.source)));
   // Prevent excessive upstream calls on an otherwise unbounded multi-index setup.
@@ -1032,6 +1036,7 @@ async function getTarget(type, id, env) {
       }
     }catch{} // Optional provider; unsupported series are normal.
   }
+  let italianName;
   if (env.TMDB_API_KEY) {
     try {
       const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id',language:'it-IT'});
@@ -1041,7 +1046,8 @@ async function getTarget(type, id, env) {
         const base=type==='movie'?'movie':'tv';
         // Keep the main Cinemeta title first and put the localized title
         // before generic spelling variants and less relevant countries.
-        aliases.splice(1,0,info.title||info.name);
+        italianName=String(info.title||info.name||'').trim();
+        aliases.splice(1,0,italianName);
         aliases.push(info.original_title,info.original_name);
         const alt=await getJSON(`https://api.themoviedb.org/3/${base}/${info.id}/alternative_titles?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
         const titles=alt.titles || alt.results || [];
@@ -1061,7 +1067,7 @@ async function getTarget(type, id, env) {
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
     meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
       (Number(v.season)!==Number(m[2]) || Number(v.episode)!==Number(m[3]))));
-  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
+  return {imdb,type,year,italianName,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
@@ -1089,6 +1095,11 @@ function makeQueries(target,env) {
     if(broadcastFirst)queries.push(...date.slice(0,2),...code.slice(0,2),alternate,...date.slice(2));
     else queries.push(...code.slice(0,2),...date.slice(0,1),alternate,code[0]+' ITA',...code.slice(2),...date.slice(1));
     queries.push(`${main} ${target.airedDate?.slice(0,4)||''}`.trim(),main);
+  }
+  // Keep the two original title lookups and the broadcast date ahead of language hints.
+  if(target.italianName && normal(target.italianName)!==normal(main) && target.imdb!=='tt0887984') {
+    const suffix=target.type==='movie'?target.year:'S'+String(target.season).padStart(2,'0')+'E'+String(target.episode).padStart(2,'0');
+    queries.splice(target.type==='movie'?2:5,0,[target.italianName,suffix,'ITA'].filter(Boolean).join(' '));
   }
   return unique(queries).slice(0,max);
 }
@@ -1511,6 +1522,7 @@ export default {
   async fetch(request, env={}, ctx={}) {
     const url=new URL(request.url);
     if(request.method==='OPTIONS') return json({},200,{'Access-Control-Allow-Methods':'GET,OPTIONS'});
+    if(url.pathname.startsWith('/discovery/')) return discovery(request,env).catch(()=>json({},503,{'Cache-Control':'no-store'}));
     const asset=url.pathname.match(/^\/captions\/([a-f0-9-]{36})\.srt$/);
     if(asset&&['GET','HEAD'].includes(request.method))return serveSrt(request,env,asset[1]).catch(()=>new Response(null,{status:404}));
     if(request.method!=='GET') return json({error:'Method not allowed'},405);
