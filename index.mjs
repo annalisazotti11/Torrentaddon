@@ -3,7 +3,7 @@
  * Access only media you are entitled to download or stream.
  */
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.0.0',
+  id: 'org.deepsearch.personale', version: '1.1.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca torrent e disponibilita gratuite ufficiali in Italia: RaiPlay, Mediaset Infinity, DMAX, Real Time e altri servizi, senza bypass DRM.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -1038,7 +1038,7 @@ async function getTarget(type, id, env) {
     } catch { /* Metadata lookup remains optional */ }
   }
   const usable=unique(aliases.map(x=>String(x||'').trim()).filter(x=>normal(x).length>=2));
-  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:usable,airedDate};
+  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique(usable.flatMap(x=>titleVariants(x,type,year))),airedDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
@@ -1051,7 +1051,7 @@ function makeQueries(target,env) {
   } else {
     const ep=`S${String(target.season).padStart(2,'0')}E${String(target.episode).padStart(2,'0')}`;
     // Both episode-code and broadcast-date release conventions must survive MAX_QUERIES.
-    const code=[`${main} ${ep}`,names[1]?`${names[1]} ${ep}`:null];
+    const code=[`${main} ${ep}`,names[1]?`${names[1]} ${ep}`:null, `${main} ${target.season}x${String(target.episode).padStart(2,'0')}`];
     const date=[];
     if(target.airedDate){
       const [y,m,d]=target.airedDate.split('-');
@@ -1063,7 +1063,7 @@ function makeQueries(target,env) {
     // Broadcast shows often use full dates, while reality/fiction uses SxxEyy.
     const broadcastFirst=target.imdb==='tt0887984';
     if(broadcastFirst)queries.push(...date.slice(0,2),...code,...date.slice(2));
-    else queries.push(...code,...date);
+    else queries.push(...code.slice(0,2),...date.slice(0,1),...code.slice(2),...date.slice(1));
     queries.push(`${main} ${target.airedDate?.slice(0,4)||''}`.trim(),main);
   }
   return unique(queries).slice(0,max);
@@ -1076,21 +1076,66 @@ function selectBroadQueries(target,queries,limit){
   return unique([...preferred,...queries]).slice(0,limit);
 }
 
+// Optional spelling variants are bounded, never used to ignore an episode or a year.
+export function titleVariants(name,type,year) {
+  const values = [name];
+  if (/\s*&\s*/.test(name)) {
+    for (const join of [' ', ' e ']) values.push(name.replace(/\s*&\s*/g,join));
+  }
+  if (type==='movie' && year) {
+    const roman=['','','II','III','IV','V','VI','VII','VIII','IX','X'];
+    const m=name.match(/^(.{3,}?)\s+(II|III|IV|V|VI|VII|VIII|IX|X|[2-9]|10)$/);
+    if(m) values.push(m[1]+' '+(roman.indexOf(m[2])>0?roman.indexOf(m[2]):roman[+m[2]]));
+  }
+  return unique(values);
+}
+
+// The same release may come from several indexes. Keep the highest ranked
+// filename, a known file selection and the maximum (not sum) of reported seeds.
+export function aggregate(entries,target,env={}) {
+  const found=new Map();
+  for(const item of entries){
+    if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'')) continue;
+    if(!verifyRelease(item,target,env.REQUIRE_YEAR!=='false'))continue;
+    const hash=item.hash.toLowerCase();
+    const prev=found.get(hash);
+    const score=rank(item);
+    const row=prev && prev.score>=score ? prev : {...item,hash,score};
+    const sources=prev?.sources||new Set();
+    if(item.source)sources.add(item.source);
+    const seeders=Math.max(prev?.seeders||0,item.seeders||0);
+    const merged={...row,sources,seeders,size:row.size||prev?.size||item.size,
+      fileIdx:row.fileIdx??prev?.fileIdx??item.fileIdx};
+    merged.score=rank(merged);
+    found.set(hash,merged);
+  }
+  const cap=Math.min(80,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
+  const all=[...found.values()].sort((a,b)=>b.score-a.score);
+  if(all.length<=cap)return all;
+  // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
+  const selected=new Set();
+  const reserve=(matches,n)=>{
+    for(const row of all){
+      if(n<=0||selected.size>=cap)break;
+      if(matches(row)){selected.add(row);n--;}
+    }
+  };
+  const ita=row=>langTags(row.title).includes('ITA?');
+  const bytes=target.type==='movie'?5e9:2.2e9;
+  reserve(ita,Math.ceil(cap/4));
+  reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5));
+  reserve(row=>langTags(row.title).includes('ENG?'),Math.ceil(cap/4));
+  reserve(()=>true,cap);
+  return all.filter(row=>selected.has(row));
+}
+
 export async function search(target,env={}) {
   const {checks}=searchPlan(target,env);
   const settled=await Promise.allSettled(checks.map(x=>x.run()));
   const entries=settled.flatMap(r=>r.status==='fulfilled'?r.value:[]);
-  const found=new Map();
-  for(const item of entries){
-    if(!verifyRelease(item,target,env.REQUIRE_YEAR!=='false'))continue;
-    const score=rank(item);
-    const key=item.hash;
-    if(!found.has(key) || score>found.get(key).score)found.set(key,{...item,score});
-  }
-  const torrentStreams = [...found.values()].sort((a,b)=>b.score-a.score)
-    .slice(0,Math.max(1,Math.min(80,Number(env.RESULT_LIMIT||50))))
+  const torrentStreams = aggregate(entries,target,env)
     .map(x=>({name:`DeepSearch | ${quality(x.title)}`,
-      description:`${x.title}\n${x.source} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${langTags(x.title)}`,
+      description:`${x.title}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${langTags(x.title)}`,
       infoHash:x.hash,
       ...(x.fileIdx!==undefined?{fileIdx:x.fileIdx}:{}),
       behaviorHints:{filename:x.title,seeders:x.seeders,indexer:x.source,
@@ -1393,8 +1438,8 @@ export default {
       if(cache) { const hit=await cache.match(request); if(hit) return hit; }
       const target=await getTarget(match[1],match[2],env);
       const streams=target ? await search(target,env) : [];
-      const res=json({streams},200,{'Cache-Control':'public, max-age=300'});
-      if(cache && ctx.waitUntil) ctx.waitUntil(cache.put(request,res.clone()));
+      const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store'});
+      if(streams.length && cache && ctx.waitUntil) ctx.waitUntil(cache.put(request,res.clone()));
       return res;
     } catch {
       // Do not expose secrets or upstream errors to users.
