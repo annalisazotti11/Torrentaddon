@@ -114,27 +114,45 @@ export async function processCaptions(job,env){
       // changes, no automatic retries after the provider's daily limit.
       const today='captions-day-'+new Date().toISOString().slice(0,10);
       const started=Number(await kv.get(today)||0);
-      const units=Math.ceil(groups.length/36);
+      const units=Math.ceil(groups.length/18);
       if(started+units>4)return save(kv,key,{state:'quota'},Math.max(90,day-Math.floor(Date.now()/1000)%day));
       await kv.put(today,String(started+units),{expirationTtl:day*2});
-      snapshot={key,groups,times:data.cues.map(c=>[c.start,c.end]),translated:[],step:0};
+      snapshot={key,groups,times:data.cues.map(c=>[c.start,c.end]),translated:[],step:0,format:2};
     }
     const {groups,times,translated}=snapshot;
     total=groups.length;sourceCues=times.length;done=translated.length;
     stage='model';
     const fixes=snapshot.fixes||[];
-    if(fixes.length){
+    if(fixes.length&&!snapshot.format){
+      // Resume legacy checkpoints without paying for completed lines twice.
+      // Retry the missing dialogue only, in keyed batches, exactly once.
+      snapshot.format=2;
+      const pending=fixes.splice(0,fixes.length);
+      for(let pos=0;pos<pending.length;pos+=144){
+        const tasks=[];
+        for(let i=pos;i<Math.min(pos+144,pending.length);i+=36){
+          const batch=pending.slice(i,i+36);
+          const lines=batch.map(([block,item])=>groups[block][item]);
+          tasks.push(translateGroup(env.AI,lines,0,true).then(out=>{
+            batch.forEach(([block,item],j)=>{
+              if(out[j])translated[block][item]=out[j];else fixes.push([block,item]);
+            });
+          }));
+        }
+        await Promise.all(tasks);
+      }
+    }else if(fixes.length){
       stage='repair';
       const batch=fixes.splice(0,34);
-      for(let n=0;n<batch.length;n+=4){
-        await Promise.all(batch.slice(n,n+4).map(async([block,item])=>{
+      for(let n=0;n<batch.length;n+=5){
+        await Promise.all(batch.slice(n,n+5).map(async([block,item])=>{
           translated[block][item]=await repairCue(env.AI,groups[block][item]);
         }));
       }
     }else{
       const end=Math.min(done+groupCount,total);
-      for(let n=done;n<end;n+=3){
-        const parts=await Promise.all(groups.slice(n,Math.min(end,n+3)).map(lines=>translateGroup(env.AI,lines,0,true)));
+      for(let n=done;n<end;n+=4){
+        const parts=await Promise.all(groups.slice(n,Math.min(end,n+4)).map(lines=>translateGroup(env.AI,lines,0,true)));
         for(const part of parts){
           part.forEach((value,i)=>{if(!value)fixes.push([translated.length,i]);});
           translated.push(part);

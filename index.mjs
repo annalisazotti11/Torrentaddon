@@ -7,7 +7,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.5.1',
+  id: 'org.deepsearch.personale', version: '1.5.2',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []

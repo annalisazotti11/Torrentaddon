@@ -14,7 +14,7 @@ async function runSource(flag, route, response, expected='Sintel.2010.1080p.BluR
  assert.ok(streams[0].description.includes(expected));
  return streams[0];
 }
-assert.equal(manifest.version,'1.5.1');
+assert.equal(manifest.version,'1.5.2');
 assert.equal(hashFrom({infoHash:'0'.repeat(40)}),null);
 await runSource('ENABLE_APIBAY','apibay.org',json([
   {id:'1',name:'Sintel.2010.1080p.BluRay.mkv',info_hash:HASH,seeders:'15',size:'4200000000'},

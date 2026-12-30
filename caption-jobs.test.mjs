@@ -224,3 +224,20 @@ test('one bad key is repaired individually with timecodes and other lines intact
   assert.equal(decoded[9].start,f.source[9].start);
   assert.equal(decoded[9].text,italian(9));
 });
+test('a legacy checkpoint resumes only untranslated lines, retaining completed translations',async t=>{
+  const f=fixture(t,7654111,{count:449});
+  await processCaptions(f.job,f.env);
+  const job=f.queue.shift().body;
+  const name='caption-work-'+job.ticket;
+  const data=JSON.parse(f.files.get(name).value);
+  delete data.format;
+  data.fixes=[[0,8],[1,1]];
+  data.translated[0][8]=null;
+  data.translated[1][1]=null;
+  f.files.set(name,{value:JSON.stringify(data)});
+  await processCaptions(job,f.env);
+  const keys=f.prompts.at(-1).options.response_format.json_schema.required;
+  assert.deepEqual(keys,['c0','c1']);
+  await processCaptions(f.queue.shift().body,f.env);
+  assert.equal((await f.status()).state,'ready');
+});
