@@ -71,3 +71,13 @@ test('errori di rete e budget non disponibile',async t=>{
   assert.deepEqual(await run('film ambientato nello spazio',env),[])
   assert.equal(called,false)
 })
+test('identificazione libera da descrizioni, ID e anno verificati per JSON strutturato',async t=>{
+  const env={TRACK_CACHE:kv(),AI:{async run(model,input){
+    assert.ok(input.response_format.json_schema);
+    return {result:{response:{matches:[{id:'tt1234567',title:'Example',year:1997},{id:'tt9999999',title:'Wrong',year:2000}]}}}
+  }}}
+  mock(t,u=>u.pathname.includes('/meta/') ? meta(u,{name:'Example'}) : {metas:[]})
+  for (const q of ['film con un viaggiatore','film in cui qualcuno trova la strada','movie with a red car']){
+    assert.deepEqual((await run(q,env)).map(m=>m.id),['tt1234567'])
+  }
+})
