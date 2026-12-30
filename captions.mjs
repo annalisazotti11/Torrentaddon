@@ -1,0 +1,158 @@
+import {englishSource} from './caption-source.mjs';
+import {cueGroups,translateGroup,isItalian} from './caption-translate.mjs';
+import {renderSrt} from './caption-codec.mjs';
+
+const day=86400, ttl=14*day, groupCount=12;
+const active=env=>Boolean(env.ENABLE_AUTO_SUBS==='true'&&env.AI&&env.CAPTION_JOBS&&env.TRACK_CACHE);
+const valid=(type,id)=>typeof id==='string'&&!/^tt0+(?=:|$)/.test(id)&&(
+  type==='movie'?/^tt\d{7,10}$/.test(id):type==='series'&&/^tt\d{7,10}:(0|[1-9]\d{0,2}):[1-9]\d{0,4}$/.test(id));
+const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const keyFor=async(type,id)=>{
+  const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(type+'/'+id));
+  return 'it-v1-'+Array.from(new Uint8Array(raw),n=>n.toString(16).padStart(2,'0')).join('');
+};
+const save=(kv,key,value,expirationTtl)=>kv.put(key,JSON.stringify(value),{expirationTtl});
+const stateOf=async(kv,key)=>kv.get(key,{type:'json',cacheTtl:30});
+const json=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status,headers:{
+  'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':'*','Cache-Control':'no-store',...extra}});
+const recent=new Map();
+
+async function requestTrack(type,id,env,origin,start){
+  if(!active(env)||!valid(type,id))return {state:'off'};
+  try{
+    const key=await keyFor(type,id);
+    const info=await stateOf(env.TRACK_CACHE,key);
+    if(info?.state==='ready'&&uuid.test(info.handle)){
+      const sub={id:'it-auto-'+info.handle,lang:'ita',label:'Italiano · traduzione automatica EN → IT',
+        url:origin+'/captions/'+info.handle+'.srt'};
+      return {state:'ready',sub};
+    }
+    if(info)return {state:info.state};
+    if(!start)return {state:'idle'};
+    if(recent.get(key)>Date.now())return {state:'queued'};
+    if(recent.size>=128)recent.delete(recent.keys().next().value);
+    recent.set(key,Date.now()+90000);
+    try{await env.CAPTION_JOBS.send({kind:'it-captions',type,id});}
+    catch{recent.delete(key);throw new Error('queue');}
+    return {state:'queued'};
+  }catch{return {state:'unavailable'};}
+}
+
+export async function attachCaptions(streams,env,type,id,origin){
+  if(!active(env))return 'off';
+  const audio=s=>s.behaviorHints?.deepSearchTracks?.audio||[];
+  const sub=s=>s.behaviorHints?.deepSearchTracks?.subtitles||[];
+  const hasIT=s=>audio(s).includes('it')||sub(s).includes('it');
+  const playable=streams.filter(s=>s.infoHash&&s.behaviorHints?.deepSearchTrackSource==='file'&&
+    audio(s).some(x=>x!=='und')&&!hasIT(s));
+  if(!playable.length)return 'idle';
+  // A stream search can trigger work only for a file already available, with
+  // no known Italian alternative. Players may request a translation directly.
+  const info=await requestTrack(type,id,env,origin,!streams.some(hasIT));
+  if(info.sub)for(const stream of playable){
+    stream.subtitles=[...(stream.subtitles||[]),info.sub];
+    const hints=stream.behaviorHints;
+    hints.indexer=(hints.indexer||'DeepSearch')+' · Sub IT IA';
+    hints.deepSearchExternalIT='auto';
+    stream.description+=' · Sub IT IA';
+  }
+  return info.state;
+}
+
+// The public-facing URL is a random, short-lived, read-only SRT capability.
+// It never contains the private path used for configuration or the worker API.
+export async function serveSrt(req,env,handle){
+  if(!active(env)||!uuid.test(handle))return new Response(null,{status:404});
+  const body=await env.TRACK_CACHE.get('caption-srt-'+handle);
+  if(!body)return new Response(null,{status:404,headers:{'Cache-Control':'no-store'}});
+  return new Response(req.method==='HEAD'?null:body,{headers:{
+    'Access-Control-Allow-Origin':'*','Content-Type':'application/x-subrip; charset=utf-8',
+    'Cache-Control':'private, max-age=900','Referrer-Policy':'no-referrer',
+    'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",
+    'Content-Disposition':'inline; filename="Italiano-Auto.srt"'}});
+}
+
+export async function subtitleRoute(path,env,origin){
+  const m=path.match(/^\/(subtitles|caption-status)\/(movie|series)\/([^/]+?)(?:\/[^/]*)?\.json$/);
+  if(!m)return null;
+  let id;
+  try{id=decodeURIComponent(m[3]);}catch{return json({subtitles:[]},400);}
+  const type=m[2];
+  if(!valid(type,id))return json({subtitles:[]},400);
+  if(m[1]==='caption-status'){
+    if(!active(env))return json({state:'off'});
+    const info=await stateOf(env.TRACK_CACHE,await keyFor(type,id));
+    const {state='idle',done,total,sourceCues,firstMs,lastMs,stage}=info||{};
+    return json({state,done,total,sourceCues,firstMs,lastMs,stage});
+  }
+  const info=await requestTrack(type,id,env,origin,true);
+  return json({subtitles:info.sub?[info.sub]:[]},200,{'X-DeepSearch-Captions':info.state});
+}
+
+// This queue has a single consumer. Keep each invocation below a bounded
+// number of network calls and checkpoint only in the private KV namespace.
+export async function processCaptions(job,env){
+  const {type,id,step=0}=job;
+  if(!active(env)||!valid(type,id)||!Number.isSafeInteger(step)||step<0||step>15)return;
+  const key=await keyFor(type,id),kv=env.TRACK_CACHE;
+  const previous=await stateOf(kv,key);
+  if(previous?.state==='ready'||(!step&&previous))return;
+  let stage='source',snapshot,total,sourceCues,done=0;
+  try{
+    if(step){
+      if(!uuid.test(job.ticket))return;
+      snapshot=await stateOf(kv,'caption-work-'+job.ticket);
+      if(!snapshot||snapshot.key!==key||snapshot.step!==step)throw new Error('checkpoint');
+    }else{
+      const data=await englishSource(type,id);
+      if(data.state!=='available')return save(kv,key,{state:data.state},data.state==='italian'?day:3600);
+      if(data.cues.length<12||data.cues.length>3200||data.cues.at(-1).end<60000)
+        return save(kv,key,{state:'unsupported'},3600);
+      const groups=cueGroups(data.cues);
+      if(groups.length>120)return save(kv,key,{state:'unsupported'},3600);
+      // One shared daily allowance for both profiles. No account or payment
+      // changes, no automatic retries after the provider's daily limit.
+      const today='captions-day-'+new Date().toISOString().slice(0,10);
+      const started=Number(await kv.get(today)||0);
+      const units=Math.ceil(groups.length/36);
+      if(started+units>4)return save(kv,key,{state:'quota'},Math.max(90,day-Math.floor(Date.now()/1000)%day));
+      await kv.put(today,String(started+units),{expirationTtl:day*2});
+      snapshot={key,groups,times:data.cues.map(c=>[c.start,c.end]),translated:[],step:0};
+    }
+    const {groups,times,translated}=snapshot;
+    total=groups.length;sourceCues=times.length;done=translated.length;
+    stage='model';
+    const end=Math.min(done+groupCount,total);
+    for(let n=done;n<end;n+=3){
+      const parts=await Promise.all(groups.slice(n,Math.min(end,n+3)).map(lines=>translateGroup(env.AI,lines)));
+      translated.push(...parts);
+      done=translated.length;
+    }
+    if(done<total){
+      stage='checkpoint';
+      const ticket=crypto.randomUUID();
+      snapshot.step=step+1;
+      await save(kv,'caption-work-'+ticket,snapshot,3600);
+      await save(kv,key,{state:'translating',done,total,sourceCues},1800);
+      await env.CAPTION_JOBS.send({kind:'it-captions',type,id,step:step+1,ticket},{delaySeconds:4});
+    }else{
+      stage='validation';
+      const lines=translated.flat();
+      if(lines.length!==sourceCues||!isItalian(lines))throw new Error('language');
+      const srt=renderSrt(times.map(([start,end],i)=>({start,end,text:lines[i]})));
+      if((srt.match(/ --> /g)||[]).length!==sourceCues)throw new Error('lines');
+      stage='storage';
+      const handle=crypto.randomUUID();
+      await kv.put('caption-srt-'+handle,srt,{expirationTtl:ttl+day});
+      await save(kv,key,{state:'ready',done,total,sourceCues,handle,firstMs:times[0][0],lastMs:times.at(-1)[1]},ttl);
+    }
+    if(step)await kv.delete('caption-work-'+job.ticket).catch(()=>{});
+  }catch(e){
+    // Keep diagnostics actionable without retaining dialogue or raw API errors.
+    if(e?.message==='checkpoint')throw new Error('checkpoint');
+    if(e?.message==='incomplete')stage='alignment';
+    else if(stage==='model'&&/rate limit|quota|neurons|429/i.test(e?.message))stage='quota';
+    else if(stage==='model'&&/invalid|not found|unsupported|unknown model/i.test(e?.message))stage='model-config';
+    await save(kv,key,{state:'failed',stage,total,done,sourceCues},180);
+  }
+}

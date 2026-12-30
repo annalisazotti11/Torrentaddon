@@ -4,8 +4,8 @@ import addon,{manifest, hashFrom,verifyRelease,search} from './index.mjs';
 const H='0123456789abcdef0123456789abcdef01234567';
 const movie={type:'movie',year:2022,aliases:['The Example','Esempio'],season:0,episode:0};
 const series={type:'series',year:2022,aliases:['The Example'],season:1,episode:2};
-test('manifest exposes only stream resource',()=>{
-  assert.deepEqual(manifest.resources,['stream']); assert.deepEqual(manifest.types,['movie','series']);
+test('manifest exposes stream and subtitle resources',()=>{
+  assert.deepEqual(manifest.resources,['stream','subtitles']); assert.deepEqual(manifest.types,['movie','series']);
 });
 test('hash from standard fields and magnet',()=>{
   assert.equal(hashFrom({infohash:H}),H);

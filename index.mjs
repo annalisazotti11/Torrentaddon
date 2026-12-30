@@ -1,15 +1,16 @@
-/** DeepSearch Personale — stream-only Stremio addon for AIOStreams v2.
+/** DeepSearch Personale — Stremio streams and subtitles addon for AIOStreams v2.
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
+import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.4.1',
+  id: 'org.deepsearch.personale', version: '1.5.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
-  resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
+  resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
 });
 
 const json = (data, status=200, extra={}) => new Response(JSON.stringify(data), {
@@ -1479,7 +1480,7 @@ function officialSearchPage(query,env){
 
 // Apply new track information even when the underlying search is still cached.
 // Keep the cached response raw so stale community data can never mask a file check.
-function withTracks(streams,saved,status,queued) {
+async function withTracks(streams,saved,status,queued,env,type,id,origin) {
   let files=0,community=0;
   const results=streams.map(s=>{
     const hints=s.behaviorHints;
@@ -1494,18 +1495,24 @@ function withTracks(streams,saved,status,queued) {
     return {...s,description,behaviorHints:{...hints,filename:audioFilename(hints.filename,summary),
       indexer:labels.indexer,deepSearchTracks:summary,deepSearchTrackSource:origin}};
   });
-  return json({streams:results},200,{'Cache-Control':results.length?'private, max-age=30':'no-store',
+  const captions=await attachCaptions(results,env,type,id,origin).catch(()=>'unavailable');
+  return json({streams:results},200,{'X-DeepSearch-Captions':captions,'Cache-Control':results.length?'private, max-age=30':'no-store',
     'X-DeepSearch-Tracks':files?'verified-'+files:status,'X-DeepSearch-Community':String(community),
     'X-DeepSearch-Background':queued?'queued':saved.state});
 }
 
 export default {
   async queue(batch,env) {
-    for(const message of batch.messages)await processJob(message.body,env,getTarget,verifyRelease);
+    for(const message of batch.messages){
+      if(message.body?.kind==='it-captions')await processCaptions(message.body,env);
+      else await processJob(message.body,env,getTarget,verifyRelease);
+    }
   },
   async fetch(request, env={}, ctx={}) {
     const url=new URL(request.url);
     if(request.method==='OPTIONS') return json({},200,{'Access-Control-Allow-Methods':'GET,OPTIONS'});
+    const asset=url.pathname.match(/^\/captions\/([a-f0-9-]{36})\.srt$/);
+    if(asset&&['GET','HEAD'].includes(request.method))return serveSrt(request,env,asset[1]).catch(()=>new Response(null,{status:404}));
     if(request.method!=='GET') return json({error:'Method not allowed'},405);
     const token=String(env.DEEPSEARCH_TOKEN||'').trim() || String(env.ADDON_TOKEN||'').trim();
     // A secret path is mandatory: no public uncontrolled scanning endpoint.
@@ -1513,6 +1520,9 @@ export default {
     const routePrefix='/'+encodeURIComponent(token);
     if(!url.pathname.startsWith(routePrefix+'/')) return json({error:'Not found'},404);
     const path=url.pathname.slice(routePrefix.length);
+    if(path.startsWith('/subtitles/')||path.startsWith('/caption-status/')){
+      return await subtitleRoute(path,env,url.origin).catch(()=>json({subtitles:[]},200,{'Cache-Control':'no-store'}))||json({},404);
+    }
     if(path==='/manifest.json') return json(manifest,200,{'Cache-Control':'public, max-age=3600'});
     if(path==='/health') return json({ok:true,version:manifest.version});
     if(path==='/sources') return json(sourceCatalog(env),200,{'Cache-Control':'no-store'});
@@ -1535,7 +1545,7 @@ export default {
       const result=await diagnose(diagnostic[1],diagnostic[2],env);
       return json(result,200,{'Cache-Control':'no-store'});
     }
-    const match=path.match(/^\/stream\/(movie|series)\/(tt\d{6,12}(?::\d+:\d+)?)\.json$/);
+    const match=path.replace(/%3a/ig,':').match(/^\/stream\/(movie|series)\/(tt\d{6,12}(?::\d+:\d+)?)\.json$/);
     if(!match) return json({error:'Not found'},404);
     try {
       const deadline=Date.now()+6500;
@@ -1550,7 +1560,7 @@ export default {
       if(hit){
         if(!background(env))return hit;
         const data=await hit.json();
-        return withTracks(data.streams,saved,hit.headers.get('X-DeepSearch-Tracks')||'skipped',false);
+        return withTracks(data.streams,saved,hit.headers.get('X-DeepSearch-Tracks')||'skipped',false,env,match[1],match[2],url.origin);
       }
       const probe=beginInspection(env,deadline,saved.hits),report={};
       let streams;
@@ -1570,7 +1580,7 @@ export default {
       }
       if(streams.length && cache && ctx.waitUntil && saved.state!=='queue-unavailable')
         ctx.waitUntil(cache.put(cacheKey.href,background(env)?res:res.clone()).catch(()=>{}));
-      return background(env)?withTracks(streams,saved,report.status??'skipped',queued):res;
+      return background(env)?withTracks(streams,saved,report.status??'skipped',queued,env,match[1],match[2],url.origin):res;
     } catch {
       // Do not expose secrets or upstream errors to users.
       return json({streams:[]},200,{'Cache-Control':'no-store'});

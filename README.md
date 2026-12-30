@@ -2,13 +2,23 @@
 
 ## Cosa contiene
 
-Addon **stream-only**, non altera Home, cataloghi o AIOMetadata. Accetta gli ID IMDb di film e serie TV, recupera metadati tramite Cinemeta, interroga gli indici abilitati sul Worker, filtra per titolo e anno/episodio, elimina duplicati tramite `infoHash` e restituisce stream torrent nel formato Stremio. AiOStreams esegue **Service Wrapping con TorBox** (per la sola ricerca di base non occorre la chiave TorBox).
+Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Accetta gli ID IMDb di film e serie TV, recupera metadati tramite Cinemeta, interroga gli indici abilitati sul Worker, filtra per titolo e anno/episodio, elimina duplicati tramite `infoHash` e restituisce stream torrent nel formato Stremio. AiOStreams esegue **Service Wrapping con TorBox** (per la sola ricerca di base non occorre la chiave TorBox).
 
 - Italiano/inglese/altre lingue: interrogazione del titolo canonico e, se si inserisce `TMDB_API_KEY`, anche titoli alternativi (fra cui IT, EN e altri). Le lingue nel nome del file NON garantiscono che la traccia audio esista.
 - Serie TV: solo risultati che indicano chiaramente l'episodio esatto (SxxEyy o NxEE). I season pack vengono scartati per evitare di selezionare il file errato.
 - Film: anno di uscita obbligatorio per limitare i falsi positivi, configurabile con `REQUIRE_YEAR`.
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
+
+## Sottotitoli automatici EN → IT dalla versione 1.5
+
+Con `ENABLE_AUTO_SUBS`, Workers AI e la coda dedicata `CAPTION_JOBS`, DeepSearch può aggiungere una traccia italiana in formato SRT. Se OpenSubtitles v3 offre già un risultato italiano completo, lo lascia al fornitore originale. In caso contrario confronta fino a due tracce inglesi per lo stesso titolo e lo stesso episodio. Le indicazioni di traccia forzata vengono escluse.
+
+La verifica parte durante la ricerca se è disponibile un file TorBox già controllato, con lingua conosciuta e senza alternative italiane verificate. Può partire anche su richiesta del lettore tramite la risorsa `subtitles`. Il modello Gemma su Cloudflare riceve solo il testo suddiviso in piccoli gruppi numerati. Il Worker conserva gli intervalli temporali originali, controlla il numero delle battute e verifica in modo indicativo la lingua. La qualità della traduzione e la sincronizzazione con montaggi diversi possono variare. Se la traccia è pronta viene esposta tramite la risorsa `subtitles` e allegata ai risultati idonei come `Sub IT IA`. La lingua audio e i sottotitoli incorporati restano distinti.
+
+I testi temporanei per la traduzione sono conservati nel KV privato fino a un’ora. Il risultato è disponibile per 14 giorni con un indirizzo casuale separato dalla chiave dell’addon. Il file scade entro un giorno ulteriore. Chi possiede il link può leggere quella singola traccia. Non pubblicare link di accesso, sottotitoli o credenziali. Il servizio non scarica il video. La protezione locale del consumo prevede quattro unità al giorno sull’istanza, ciascuna fino a 36 gruppi. Vale anche la quota del piano [Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/). Per interrompere la funzione disattivare `ENABLE_AUTO_SUBS`.
+
+La prima richiesta può restituire un elenco vuoto durante la preparazione. Aggiornare le fonti e riaprire i sottotitoli dopo qualche minuto. Per assistenza la rotta privata `/caption-status/{type}/{id}.json` riporta lo stato senza contenuti, link o credenziali. In AIOStreams lasciare che la voce Custom erediti le risorse dal manifest o abilitare Streams e Subtitles. Gli altri fornitori di sottotitoli rimangono attivi.
 
 ## Lettura delle tracce dalla libreria TorBox
 

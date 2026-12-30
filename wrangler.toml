@@ -9,6 +9,7 @@ compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
 [vars]
+ENABLE_AUTO_SUBS = "true"
 ENABLE_KNABEN = "true"
 ENABLE_EZTV = "true"
 ENABLE_YTS = "true"
@@ -72,4 +73,19 @@ queue = "deepsearch-track-jobs"
 max_batch_size = 1
 max_batch_timeout = 2
 max_retries = 1
+max_concurrency = 1
+
+[ai]
+binding = "AI"
+
+[[queues.producers]]
+binding = "CAPTION_JOBS"
+queue = "deepsearch-it-captions"
+
+[[queues.consumers]]
+queue = "deepsearch-it-captions"
+max_batch_size = 1
+max_batch_timeout = 2
+max_retries = 1
+retry_delay = 15
 max_concurrency = 1
