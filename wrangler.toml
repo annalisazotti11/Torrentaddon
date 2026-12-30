@@ -2,6 +2,7 @@ name = "torrentaddon"
 main = "index.mjs"
 compatibility_date = "2026-11-01"
 workers_dev = true
+compatibility_flags = ["nodejs_compat"]
 
 # Preserve additional dashboard variables across Workers Builds deployments.
 # Require the private access token before promoting a new Worker.
@@ -39,7 +40,8 @@ ENABLE_BITTORRENTED = "true"
 ENABLE_RARBG_SEARCH = "true"
 ENABLE_TORBOX_SEARCH = "true"
 ENABLE_TRACK_PROBE = "true"
-TRACK_PROBE_LIMIT = "2"
+TRACK_FOREGROUND_CHECKS = "2"
+ENABLE_COMMUNITY_TRACKS = "true"
 ENABLE_TSP_SEARCH = "true"
 
 # v1.0.0 expanded public torrent-source adapters
@@ -57,3 +59,17 @@ MAX_JSON_FEEDS_PER_REQUEST = "8"
 
 [secrets]
 required = ["DEEPSEARCH_TOKEN"]
+
+[[kv_namespaces]]
+binding = "TRACK_CACHE"
+
+[[queues.producers]]
+binding = "TRACK_JOBS"
+queue = "deepsearch-track-jobs"
+
+[[queues.consumers]]
+queue = "deepsearch-track-jobs"
+max_batch_size = 1
+max_batch_timeout = 2
+max_retries = 1
+max_concurrency = 1

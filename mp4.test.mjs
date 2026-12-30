@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {locateMoov,parseMp4Tracks} from './mp4.mjs';
+import {locateMoov,parseMp4Tracks,parseMp4Sparse} from './mp4.mjs';
 
 const u32 = n => {const b=Buffer.alloc(4); b.writeUInt32BE(n); return b;};
 const join = (...parts) => Buffer.concat(parts.map(p=>typeof p==='string' ? Buffer.from(p) : p));
@@ -24,7 +24,7 @@ function track(handler,lang='eng',opt={}) {
     box('mdia',box('hdlr',Buffer.alloc(8),handler,Buffer.alloc(12),name,'\0'),
       box('mdhd',md),...(tag?[box('elng',u32(0),tag,'\0')]:[]),
       box('minf',box('stbl',box('stsd',u32(0),u32(1),
-        box(codec,Buffer.alloc(8),u32(flags),Buffer.alloc(26)))))));
+        box(codec,Buffer.alloc(8),u32(flags),Buffer.alloc(26))),...(opt.tables||[])))));
 }
 
 test('MP4 distinguishes audio, captions and disabled alternative tracks',()=>{
@@ -72,4 +72,78 @@ test('MP4 handles large-size moov and rejects missing bytes or broken boundaries
   assert.equal(locateMoov(join(ftyp,u32(0),'mdat',box('moov',body))),null);
   assert.equal(locateMoov(join(ftyp,wide('mdat',2**53)),Number.MAX_SAFE_INTEGER),null);
   assert.equal(parseMp4Tracks(Buffer.from('fake moov trak hdlr soun ita')),null);
+});
+
+function largeTrack(handler,lang,id,codec='mp4a') {
+  // A variable-size sample table and a separate chunk offset table, both
+  // larger than a single request. Neither is needed to identify the language.
+  const entries = Buffer.alloc(4*270000);
+  const tables=[box('stsz',u32(0),u32(0),u32(270000),entries),
+    box('stco',u32(0),u32(32000),entries.subarray(0,32000*4))];
+  return track(handler,lang,{id,codec,tables});
+}
+
+test('sparse MP4 inspects all tracks in a large fast-start moov without touching mdat',async()=>{
+  const front=file(largeTrack('vide','ita',1,'avc1'),largeTrack('soun','deu',2,'ec-3'),
+    largeTrack('soun','eng',3),track('sbtl','ita',{id:4,codec:'tx3g',flags:0x80000000}));
+  const head=front.subarray(0,65536), calls=[];
+  const result=await parseMp4Sparse(head,front.length+2**34,async (offset,size)=>{
+    calls.push({offset,size});
+    return front.subarray(offset,offset+size);
+  });
+  assert.deepEqual(result,parseMp4Tracks(front));
+  assert.deepEqual(result.map(x=>[x.language,x.forced]),[['deu',false],['eng',false],['ita',true]]);
+  assert.ok(calls.length>0 && calls.length<=4);
+  assert.ok(calls.every(({offset,size})=>offset>=head.length && size<=65536 && offset+size<=front.length));
+});
+
+test('sparse MP4 can jump over a 64-bit mdat and read a large tail moov, ignoring forged tracks in mdat',async()=>{
+  const mdatSize=2**34+128, end=ftyp.length+mdatSize;
+  const head=join(ftyp,wide('mdat',mdatSize),box('moov',track('soun','ita')));
+  const tail=box('moov',largeTrack('vide','und',1,'avc1'),largeTrack('soun','deu',2),
+    track('sbtl','eng',{id:3,codec:'tx3g'}));
+  const calls=[];
+  const result=await parseMp4Sparse(head,end+tail.length,async (offset,size)=>{
+    calls.push({offset,size});
+    return tail.subarray(offset-end,offset-end+size);
+  });
+  assert.deepEqual(result,parseMp4Tracks(tail));
+  assert.deepEqual(result.map(x=>x.language),['deu','eng']);
+  assert.ok(calls.length>0 && calls.length<=4);
+  assert.ok(calls.every(({offset,size})=>offset>=end && size<=65536 && offset+size<=end+tail.length));
+});
+
+test('sparse MP4 never reports partial tracks, honours lower limits and caps reads at four',async()=>{
+  const pad=box('free',Buffer.alloc(70000));
+  const data=file(track('soun','eng'),pad,pad,pad,pad,pad,track('soun','ita',{id:2}));
+  for (const limit of [0,1,2,4,50]) {
+    const calls=[];
+    const result=await parseMp4Sparse(data.subarray(0,1024),data.length,async (p,n)=>{
+      calls.push(n);
+      return data.subarray(p,p+n);
+    },limit);
+    assert.equal(result,null);
+    assert.equal(calls.length,Math.min(limit,4));
+    assert.ok(calls.every(n=>n>0 && n<=65536));
+  }
+});
+
+test('sparse MP4 skips unnecessary requests and rejects invalid boxes, short ranges and errors',async()=>{
+  let calls=0;
+  const bytes=file(track('soun','ita'));
+  const stop=async()=>{calls++; throw Error('unavailable');};
+  assert.deepEqual(await parseMp4Sparse(bytes,bytes.length,stop,0),parseMp4Tracks(bytes));
+  for (const bad of [join(ftyp,u32(7),'moov'),join(ftyp,u32(2048),'moov',u32(2),'trak'),
+    join(ftyp,u32(4097),'mdat'),Buffer.from('error')]){
+    assert.equal(await parseMp4Sparse(bad,4096,stop),null);
+  }
+  assert.equal(calls,0);
+  const head=bytes.subarray(0,42);
+  assert.equal(await parseMp4Sparse(head,bytes.length,stop),null);
+  assert.equal(calls,1);
+  assert.equal(await parseMp4Sparse(head,bytes.length,async(p,n)=>bytes.subarray(p,p+n-1)),null);
+  for (let n=ftyp.length+8;n<bytes.length;n++) {
+    const from=async(p,len)=>bytes.subarray(p,p+len);
+    assert.deepEqual(await parseMp4Sparse(bytes.subarray(0,n),bytes.length,from),parseMp4Tracks(bytes));
+  }
 });

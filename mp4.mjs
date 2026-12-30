@@ -47,15 +47,25 @@ export function parseMp4Tracks(bytes) {
   const hit = locateMoov(bytes);
   if (!hit) return null;
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  try {
+    return extractTracks(v, header(v, hit.offset, bytes.length), (p,q)=>bytes.subarray(p,q));
+  } catch { return null; }
+}
+
+// The same box validation and track decoding is used with either a continuous
+// DataView or a bounded set of windows fetched at exact box boundaries.
+function extractTracks(v, moov, read, sparse=false) {
   let budget = 8192;
   const invalid = () => { throw new RangeError('Bad MP4 metadata'); };
-  function children(parent, skip=0) {
+  function children(parent, skip=0, stopAt) {
     const list = [];
+    if (skip>parent.end-parent.start) invalid();
     for (let p=parent.start+skip; p<parent.end;) {
       if (--budget < 0) invalid();
       const box = header(v, p, parent.end);
       if (!box) invalid();
       list.push(box);
+      if (stopAt && box.type===stopAt) break;
       p = box.end;
     }
     return list;
@@ -68,26 +78,30 @@ export function parseMp4Tracks(bytes) {
   function text(box, skip=0) {
     if (!box || box.start+skip >= box.end) return '';
     const p = box.start+skip;
-    return decoder.decode(bytes.subarray(p, Math.min(box.end,p+256))).split('\0',1)[0]
+    return decoder.decode(read(p, Math.min(box.end,p+256))).split('\0',1)[0]
       .replace(/[\x00-\x1f\x7f]/g,' ').trim();
   }
   function lang(media) {
     const mdhd = one(media,'mdhd'), elng = one(media,'elng');
     let code = 'und';
     if (mdhd) {
+      if (mdhd.end-mdhd.start<24) invalid();
       const version = v.getUint8(mdhd.start);
       const pos = mdhd.start+(version===1 ? 32 : 20);
       if (version>1 || pos+4>mdhd.end) invalid();
       code = packedLang(v.getUint16(pos));
     }
     // elng is a FullBox in ISO BMFF. QuickTime also permits a plain string.
-    const tag = text(elng, elng && v.getUint8(elng.start)===0 ? 4 : 0);
+    const tag = text(elng, elng && elng.start<elng.end && v.getUint8(elng.start)===0 ? 4 : 0);
     return /^[a-z]{2,3}(?:-[a-z\d]{1,8})*$/i.test(tag) && !/^und(?:-|$)/i.test(tag) ? tag.toLowerCase() : code;
   }
   function samples(media) {
     let box;
     for (const id of ['minf','stbl','stsd']) {
-      box = one(box ? children(box) : media,id);
+      // A sparse read only needs the sample descriptions. Do not fetch
+      // offsets or timing tables that follow stsd inside a large stbl.
+      const stopAt = sparse && id==='stsd' ? id : undefined;
+      box = one(box ? children(box,0,stopAt) : media,id);
       if (!box) return [];
     }
     if (box.end-box.start<8 || v.getUint8(box.start)!==0) invalid();
@@ -95,47 +109,106 @@ export function parseMp4Tracks(bytes) {
     if (entries.length!==v.getUint32(box.start+4)) invalid();
     return entries;
   }
-  try {
-    const moov = header(v, hit.offset, bytes.length);
-    const tracks = children(moov).filter(t=>t.type==='trak');
-    if (!tracks.length || tracks.length>256) return null;
-    const chapters = new Set(), found = [];
-    for (const t of tracks) {
-      const parts = children(t);
-      const tkhd = one(parts,'tkhd'), tref = one(parts,'tref');
-      let id, enabled = false;
-      if (tkhd) {
-        const ver = v.getUint8(tkhd.start);
-        const pos = tkhd.start+(ver===1 ? 20 : 12);
-        if (ver>1 || pos+4>tkhd.end) invalid();
-        id = v.getUint32(pos);
-        enabled = !!(v.getUint8(tkhd.start+3)&1);
-      }
-      if (tref) {
-        for (const ref of children(tref)) if (ref.type==='chap') {
-          if ((ref.end-ref.start)%4 || ref.end-ref.start>1024) invalid();
-          for (let p=ref.start; p<ref.end; p+=4) chapters.add(v.getUint32(p));
-        }
-      }
-      const mdia = one(parts,'mdia');
-      if (!mdia) invalid();
-      const media = children(mdia), h = one(media,'hdlr');
-      if (!h || h.end-h.start<12) invalid();
-      const handler = fourCC(v,h.start+8);
-      if (!['soun','subt','sbtl','clcp','text'].includes(handler)) continue;
-      const type = handler==='soun' ? 'audio' : 'subtitle';
-      const entries = samples(media);
-      const codec = entries[0]?.type || '';
-      // Generic QuickTime text tracks are often chapter labels or metadata.
-      if (handler==='text' && !['tx3g','wvtt','stpp'].includes(codec)) continue;
-      const udta = one(parts,'udta');
-      const name = (udta && text(one(children(udta),'name'))) || text(h,24);
-      // tx3g display flag 0x80000000 marks *all* cues as forced. A track
-      // with only some forced cues (0x40000000) can still be full subtitles.
-      const forced = type==='subtitle' && entries.length>0 && entries.every(e=>
-        e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000));
-      found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled}});
+  const tracks = children(moov).filter(t=>t.type==='trak');
+  if (!tracks.length || tracks.length>256) return null;
+  const chapters = new Set(), found = [];
+  for (const t of tracks) {
+    const parts = children(t);
+    const tkhd = one(parts,'tkhd'), tref = one(parts,'tref');
+    let id, enabled = false;
+    if (tkhd) {
+      if (tkhd.end-tkhd.start<16) invalid();
+      const ver = v.getUint8(tkhd.start);
+      const pos = tkhd.start+(ver===1 ? 20 : 12);
+      if (ver>1 || pos+4>tkhd.end) invalid();
+      id = v.getUint32(pos);
+      enabled = !!(v.getUint8(tkhd.start+3)&1);
     }
-    return found.filter(x=>!chapters.has(x.id)).map(x=>x.track);
-  } catch { return null; }
+    if (tref) {
+      for (const ref of children(tref)) if (ref.type==='chap') {
+        if ((ref.end-ref.start)%4 || ref.end-ref.start>1024) invalid();
+        for (let p=ref.start; p<ref.end; p+=4) chapters.add(v.getUint32(p));
+      }
+    }
+    const mdia = one(parts,'mdia');
+    if (!mdia) invalid();
+    const media = children(mdia), h = one(media,'hdlr');
+    if (!h || h.end-h.start<12) invalid();
+    const handler = fourCC(v,h.start+8);
+    if (!['soun','subt','sbtl','clcp','text'].includes(handler)) continue;
+    const type = handler==='soun' ? 'audio' : 'subtitle';
+    const entries = samples(media);
+    const codec = entries[0]?.type || '';
+    // Generic QuickTime text tracks are often chapter labels or metadata.
+    if (handler==='text' && !['tx3g','wvtt','stpp'].includes(codec)) continue;
+    const udta = one(parts,'udta');
+    const name = (udta && text(one(children(udta),'name'))) || text(h,24);
+    // tx3g display flag 0x80000000 marks *all* cues as forced. A track
+    // with only some forced cues (0x40000000) can still be full subtitles.
+    const forced = type==='subtitle' && entries.length>0 && entries.every(e=>
+      e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000));
+    found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled}});
+  }
+  return found.filter(x=>!chapters.has(x.id)).map(x=>x.track);
+}
+
+// A miss restarts the bounded metadata walk with an additional window. No
+// allocation depends on a box size, even for gigabyte-scale moov and mdat.
+class MissingWindow {
+  constructor(offset) { this.offset=offset; }
+}
+
+export async function parseMp4Sparse(head, fileSize, readRange, maxRequests=4) {
+  const hit = locateMoov(head, fileSize);
+  if (!hit || !Number.isSafeInteger(maxRequests) || maxRequests<0) return null;
+  if (hit.size!==null && hit.offset+hit.size<=head.length) return parseMp4Tracks(head);
+  const windows=[{offset:0, bytes:head}];
+  let remaining=Math.min(maxRequests,4);
+  function byte(p) {
+    if (!Number.isSafeInteger(p) || p<0 || p>=fileSize) throw new RangeError();
+    for (const w of windows) {
+      const i=p-w.offset;
+      if (i>=0 && i<w.bytes.length) return w.bytes[i];
+    }
+    throw new MissingWindow(p);
+  }
+  const v={
+    byteLength:fileSize,
+    getUint8:byte,
+    getUint16:p=>byte(p)*256+byte(p+1),
+    getUint32:p=>byte(p)*16777216+byte(p+1)*65536+byte(p+2)*256+byte(p+3)
+  };
+  const read=(p,q)=>Uint8Array.from({length:q-p},(_,i)=>byte(p+i));
+  for (;;) {
+    let end=0;
+    try {
+      // If the initial range ends within mdat, inspect only subsequent box
+      // headers until moov is located. Do not search mdat for a byte pattern.
+      let p=hit.offset;
+      for (let n=0; n<512; n++) {
+        const box=header(v,p,fileSize);
+        if (!box) return null;
+        if (box.type==='moov') {
+          end=box.end;
+          return extractTracks(v,box,read,true);
+        }
+        if (!['free','wide','skip','mdat'].includes(box.type)) return null;
+        p=box.end;
+      }
+      return null;
+    } catch (e) {
+      if (!(e instanceof MissingWindow) || remaining--<=0) return null;
+      const start=e.offset;
+      // Before locating moov only request a box header. After that, keep
+      // each request strictly within moov and do not reread cached bytes.
+      let amount=Math.min(end ? 65536 : 16,(end||fileSize)-start);
+      for (const w of windows) if (w.offset>start) amount=Math.min(amount,w.offset-start);
+      if (amount<=0) return null;
+      try {
+        const bytes=await readRange(start,amount);
+        if (!(bytes instanceof Uint8Array) || bytes.length!==amount) return null;
+        windows.push({offset:start,bytes});
+      } catch { return null; }
+    }
+  }
 }

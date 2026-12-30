@@ -2,9 +2,10 @@
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
+import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.3.0',
+  id: 'org.deepsearch.personale', version: '1.4.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -1195,6 +1196,7 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
   const found=aggregate(entries,target,env);
   const inspection=await probe?.finish().catch(()=>null);
   report.status=inspection?.status??'off';
+  if(background(env))report.candidates=found.map(candidate);
   const torrentStreams = found.map(x=>{
     const hit=inspection?.results.get(x.hash);
     const summary=hit&&(!hit.multi||x.fileIdx===undefined||x.fileIdx===hit.fileId)?hit.summary:null;
@@ -1206,7 +1208,7 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
       infoHash:x.hash,
       ...(x.fileIdx!==undefined?{fileIdx:x.fileIdx}:{}),
       behaviorHints:{filename,seeders:x.seeders,indexer:labels?.indexer??x.source,
-        ...(summary?{deepSearchTracks:summary}:{}),
+        ...(summary?{deepSearchTracks:summary,deepSearchTrackSource:'file'}:{}),
         ...(x.size!==undefined?{folderSize:x.size}:{}),
         ...(x.published && !Number.isNaN(Date.parse(String(x.published)))?{publishDate:new Date(x.published).toISOString()}:{}),
       }};
@@ -1467,7 +1469,32 @@ function officialSearchPage(query,env){
   <footer>La presenza di un link non garantisce la disponibilità della singola puntata né la gratuità. I link di ricerca aprono Google con risultati limitati al sito ufficiale. I contenuti FREE di discovery+ sono differenti dal catalogo a pagamento; Mediaset Infinity e Rakuten TV possono richiedere un account. La verifica opzionale dei titoli è fornita da <a href="https://www.watchmode.com/" rel="noopener noreferrer" target="_blank">Watchmode.com</a>.</footer></body></html>`;
 }
 
+// Apply new track information even when the underlying search is still cached.
+// Keep the cached response raw so stale community data can never mask a file check.
+function withTracks(streams,saved,status,queued) {
+  let files=0,community=0;
+  const results=streams.map(s=>{
+    const hints=s.behaviorHints;
+    if(hints?.deepSearchTrackSource==='file'){files++;return s;}
+    const hit=saved.hits.get(s.infoHash);
+    if(!hints||!hit||hit.fileIdx!==s.fileIdx||hit.until<=Date.now())return s;
+    const {summary,origin}=hit;
+    if(origin==='file')files++;else community++;
+    const labels=trackLabels(summary,hints.indexer);
+    const description=s.description.replace(/[\u{1F1E6}-\u{1F1FF}]/gu,'')
+      .replace(/(\d+ seed · )[^\n]*$/,(_,prefix)=>prefix+labels.text+(origin==='community'?' · AIO Community':''));
+    return {...s,description,behaviorHints:{...hints,filename:audioFilename(hints.filename,summary),
+      indexer:labels.indexer,deepSearchTracks:summary,deepSearchTrackSource:origin}};
+  });
+  return json({streams:results},200,{'Cache-Control':results.length?'private, max-age=30':'no-store',
+    'X-DeepSearch-Tracks':files?'verified-'+files:status,'X-DeepSearch-Community':String(community),
+    'X-DeepSearch-Background':queued?'queued':saved.state});
+}
+
 export default {
+  async queue(batch,env) {
+    for(const message of batch.messages)await processJob(message.body,env,getTarget,verifyRelease);
+  },
   async fetch(request, env={}, ctx={}) {
     const url=new URL(request.url);
     if(request.method==='OPTIONS') return json({},200,{'Access-Control-Allow-Methods':'GET,OPTIONS'});
@@ -1510,8 +1537,14 @@ export default {
       cacheKey.searchParams.set('v',manifest.version);
       cacheKey.searchParams.set('mode',env.OFFICIAL_IN_STREAMS==='false'?'internal':'mixed');
       cacheKey.searchParams.set('tracks',tracksEnabled(env)?'on':'off');
-      if(cache) { const hit=await cache.match(cacheKey.href); if(hit) return hit; }
-      const probe=beginInspection(env,deadline),report={};
+      const [hit,saved]=await Promise.all([cache?cache.match(cacheKey.href).catch(()=>null):null,
+        loadTracks(env,match[1],match[2])]);
+      if(hit){
+        if(!background(env))return hit;
+        const data=await hit.json();
+        return withTracks(data.streams,saved,hit.headers.get('X-DeepSearch-Tracks')||'skipped',false);
+      }
+      const probe=beginInspection(env,deadline,saved.hits),report={};
       let streams;
       try{
         const target=await getTarget(match[1],match[2],env);
@@ -1519,8 +1552,17 @@ export default {
       }finally{probe?.stop();}
       const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store',
         'X-DeepSearch-Tracks':report.status??'skipped'});
-      if(streams.length && cache && ctx.waitUntil) ctx.waitUntil(cache.put(cacheKey.href,res.clone()));
-      return res;
+      let queued=false;
+      if(background(env)){
+        const job=createJob(match[1],match[2],report.candidates,streams,saved);
+        if(job){
+          // A queue outage must not turn a successful search into a blank page.
+          try{await env.TRACK_JOBS.send(job);queued=true;}catch{saved.state='queue-unavailable';}
+        }
+      }
+      if(streams.length && cache && ctx.waitUntil && saved.state!=='queue-unavailable')
+        ctx.waitUntil(cache.put(cacheKey.href,background(env)?res:res.clone()).catch(()=>{}));
+      return background(env)?withTracks(streams,saved,report.status??'skipped',queued):res;
     } catch {
       // Do not expose secrets or upstream errors to users.
       return json({streams:[]},200,{'Cache-Control':'no-store'});

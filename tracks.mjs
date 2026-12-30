@@ -1,5 +1,5 @@
 import {parseMatroskaTracks} from './matroska.mjs';
-import {locateMoov,parseMp4Tracks} from './mp4.mjs';
+import {locateMoov,parseMp4Tracks,parseMp4Sparse} from './mp4.mjs';
 
 // TorBox only. The client cannot supply a URL or select a library item by ID.
 // Never return temporary links, API responses, track names, or exception messages.
@@ -28,7 +28,7 @@ export function languageSummary(tracks) {
       const partial=t.forced||/\b(?:forced|forzat[ioe]|signs?\s*(?:&|and|\+)\s*songs?|signs? only|songs? only|solo cartelli)\b/i.test(t.name);
       (partial?forced:subtitles).add(code);
     }else if(t.type==='audio'){
-      (/\b(?:commentary|commento|commentaire|kommentar)\b/i.test(t.name)?commentary:audio).add(code);
+      (t.commentary||/\b(?:commentary|commento|commentaire|kommentar)\b/i.test(t.name)?commentary:audio).add(code);
     }
   }
   return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary]};
@@ -54,7 +54,7 @@ export const tracksEnabled=env=>Boolean(keyFor(env));
 
 class ProbeError extends Error {}
 function fail(code) { throw new ProbeError(code); }
-async function readBytes(res,cap) {
+export async function readBytes(res,cap) {
   if(!res.body || Number(res.headers.get('content-length'))>cap){
     await res.body?.cancel(); fail('length');
   }
@@ -122,9 +122,11 @@ export async function inspectFile(item,key,signal) {
     }
   }else{
     const hit=locateMoov(head,file.size);
-    if(hit && (hit.size??0)<=1048576){
+    if(hit && hit.size!==null && hit.size<=262144){
       if(hit.size!==null&&hit.offset+hit.size<=head.length)rows=parseMp4Tracks(head);
-      else rows=parseMp4Tracks(await range(url.href,hit.offset,hit.size??1048576,file.size,signal));
+      else rows=parseMp4Tracks(await range(url.href,hit.offset,hit.size,file.size,signal));
+    }else if(hit){
+      rows=await parseMp4Sparse(head,file.size,(offset,amount)=>range(url.href,offset,amount,file.size,signal));
     }
   }
   if(!rows)fail('metadata');
@@ -152,14 +154,25 @@ function remember(id,value) {
   memo.set(id,{value,until:Date.now()+86400000});
 }
 
-export function beginInspection(env,deadline) {
+export function libraryPage(env,offset,signal) {
+  const key=keyFor(env);
+  if(!key||!isId(offset))fail('disabled');
+  return torbox('mylist',key,signal,{limit:1000,offset});
+}
+export function readReady(env,item,signal){
+  const key=keyFor(env);
+  if(!key)fail('disabled');
+  return inspectFile(item,key,signal);
+}
+
+export function beginInspection(env,deadline,saved) {
   const key=keyFor(env);
   if(!key||deadline<=Date.now())return null;
   const controller=new AbortController();
   const {signal}=controller;
   const results=new Map(), pending=new Map(), started=new Set();
   let ready,closed=false,state='pending',attempts=0;
-  const limit=Math.min(4,Math.max(1,Math.floor(+env.TRACK_PROBE_LIMIT||2)));
+  const limit=Math.min(4,Math.max(1,Math.floor(+env.TRACK_FOREGROUND_CHECKS||2)));
   const jobs=[];
   function error(e){
     if(!closed)state=e instanceof ProbeError?e.message:signal.aborted?'timeout':'unavailable';
@@ -168,6 +181,8 @@ export function beginInspection(env,deadline) {
     if(closed||signal.aborted||!row?.hash||typeof row.hash!=='string')return;
     const hash=row.hash.toLowerCase();
     if(started.has(hash)||!/^[a-f0-9]{40}$/.test(hash))return;
+    const previous=saved?.get(hash);
+    if(previous?.origin==='file'&&previous.fileIdx===row.fileIdx&&previous.until>Date.now())return;
     if(!ready){if(pending.size<4096)pending.set(hash,row);return;}
     const t=ready.get(hash);
     if(!t||!match(row.title))return;
