@@ -3,9 +3,9 @@
  * Access only media you are entitled to download or stream.
  */
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.1.1',
+  id: 'org.deepsearch.personale', version: '1.2.0',
   name: 'DeepSearch Personale',
-  description: 'Ricerca torrent e disponibilita gratuite ufficiali in Italia: RaiPlay, Mediaset Infinity, DMAX, Real Time e altri servizi, senza bypass DRM.',
+  description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
 });
 
@@ -32,7 +32,7 @@ export function hashFrom(item) {
       bits=(bits<<5) | 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(ch); count+=5;
       if(count>=8) { count-=8; bytes.push((bits >> count)&255); bits&=(1<<count)-1; }
     }
-    return bytes.length===20 ? bytes.map(b=>b.toString(16).padStart(2,'0')).join('') : null;
+    return bytes.length===20 && bytes.some(Boolean) ? bytes.map(b=>b.toString(16).padStart(2,'0')).join('') : null;
   }
   return null;
 }
@@ -92,6 +92,7 @@ function matchPrefix(release, alias, aliases=[]) {
   let rest=releaseN.slice(name.length).trim();
   if(!rest) return '';
   const validStart = value => markers.test(value.split(' ')[0])
+    || /^(?:italiano|multiaudio|multi\d{1,2}|s\d{1,2}(?:ep|episodio|episode)\d{1,3})\b/.test(value)
     || /^(?:\d{1,2}\s+\d{1,2}\s+20\d{2})\b/.test(value)
     // Italian broadcast releases frequently begin 'Puntata del ...' instead of SxxEyy.
     || /^(?:(?:la|il)\s+)?(?:puntata|episodio|episode)(?:\s+(?:del|dell|di|of))?\s+/i.test(value)
@@ -115,8 +116,8 @@ function matchPrefix(release, alias, aliases=[]) {
 export function verifyRelease(entry, target, requireYear=true) {
   const title=String(entry.title || entry.name || entry.filename || '').trim();
   const coded=title.replace(/_/g,' ');
-  if (!title || junk.test(coded)) return null;
-  if (target.type==='movie' && /\bS\d{1,2}[ .-]*E\d{1,3}\b/i.test(coded)) return null;
+  if (!title || junk.test(coded) || /https?:\/\/|magnet:\?|[\r\n]/i.test(title)) return null;
+  if (target.type==='movie' && /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*\d{1,3}\b/i.test(coded)) return null;
   const aliases = [...target.aliases].sort((a,b)=>normal(b).length-normal(a).length);
   let rem=null;
   for (const alias of aliases) { rem=matchPrefix(title, alias, aliases); if(rem!==null) break; }
@@ -128,11 +129,11 @@ export function verifyRelease(entry, target, requireYear=true) {
     if (requireYear && year && !releaseYear) return null;
     if (/\b(?:complete|collection|trilogy|duology|pack)\b/i.test(coded)) return null;
   } else {
-    const episodes = [...coded.matchAll(/\bS(\d{1,2})[ .-]*(?:E|EP|EPISODE)[ .-]*(\d{1,3})\b/gi)];
+    const episodes = [...coded.matchAll(/\bS(\d{1,2})[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*(\d{1,3})\b/gi)];
     const alt = [...coded.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
     const local=[...coded.matchAll(/\b(?:stagione|season)[ .-]*(\d{1,3})[ .-]*(?:puntata|episodio|episode|ep)[ .-]*(\d{1,3})\b/gi)];
     const codes=[...episodes,...alt,...local];
-    if(codes.length>1 || /\bS\d{1,2}[ .-]*E\d{1,3}E\d/i.test(coded))return null;
+    if(codes.length>1 || /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)\d{1,3}E\d/i.test(coded))return null;
     if(codes.some(m=>/^[ .]*(?:(?:to|through|-|&|\+)[ .-]*(?:e|ep)?|ep?)[ .-]*\d{1,3}\b/i.test(coded.slice(m.index+m[0].length))))return null;
     const matches = codes.map(m => [+m[1],+m[2]]);
     const matchEpisode = matches.length===1 && matches[0][0]===target.season && matches[0][1]===target.episode;
@@ -160,7 +161,7 @@ function langTags(remainder) {
   const tags=[];
   if(words.some(w=>['ita','italian','italiano'].includes(w))) tags.push('ITA?');
   if(words.some(w=>['eng','english'].includes(w))) tags.push('ENG?');
-  if(words.some(w=>['multi','multiaudio','dual'].includes(w))) tags.push('MULTI?');
+  if(words.some(w=>/^(?:multi(?:audio|\d{1,2})?|dual(?:audio)?)$/.test(w))) tags.push('MULTI?');
   return tags.length ? tags.join('+') : 'audio non verificato';
 }
 function rank(item) {
@@ -184,7 +185,10 @@ function fromResult(item, source) {
 function unpack(raw) {
   const first = raw?.hits?.hits || raw?.results || raw?.torrents || raw?.data?.results || raw?.data || raw?.hits || raw?.items || raw?.documents || raw;
   if(!Array.isArray(first)) return [];
-  return first.map(x=>x?._source || x?.source || x).filter(Boolean);
+  // Some indexes return a flat row with the tracker name in "source".
+  // Only unwrap nested result objects, never replace the row with that name.
+  return first.map(x=>x?._source && typeof x._source==='object' ? x._source :
+    x?.source && typeof x.source==='object' && !x.title && !x.name ? x.source : x).filter(Boolean);
 }
 async function getJSON(url, opts={}) {
   const ctrl=new AbortController();
@@ -735,9 +739,9 @@ async function searchLimeTorrents(q){
     if(!torrents.length && !/tt-name/i.test(html))throw Error('LimeTorrents listing not recognized');
     return torrents;
   }));
-  const found=results.find(x=>x.status==='fulfilled' && x.value.length);
-  if(found)return found.value;
-  if(results.some(x=>x.status==='fulfilled'))return [];
+  // Mirrors can contain different releases. Keep all successful replies and
+  // let aggregate() deduplicate by hash after title/episode verification.
+  if(results.some(x=>x.status==='fulfilled'))return results.flatMap(x=>x.status==='fulfilled'?x.value:[]);
   throw results.find(x=>x.status==='rejected')?.reason||Error('All LimeTorrents mirrors failed');
 }
 
@@ -756,11 +760,12 @@ export function parse1337xListing(html){
   }
   return found;
 }
-async function search1337x(q){
+async function search1337x(q,target,env){
   const mirrors=['1337x.to','1337x.st','1337x.gd'];
   const results=await Promise.allSettled(mirrors.map(async host=>{
     const html=await getHTML(`https://${host}/search/${encodeURIComponent(safeQuery(q))}/1/`);
-    const rows=parse1337xListing(html).slice(0,3);
+    // Spend the same three detail requests on matching episodes/movies.
+    const rows=parse1337xListing(html).filter(row=>verifyRelease(row,target,env.REQUIRE_YEAR!=='false')).slice(0,3);
     if(!rows.length){if(/<tbody/i.test(html))return [];throw Error('1337x listing unavailable');}
     const hits=await Promise.allSettled(rows.map(async row=>{
       const detail=await getHTML(`https://${host}${row.path}`);
@@ -769,9 +774,7 @@ async function search1337x(q){
     }));
     return hits.flatMap(x=>x.status==='fulfilled'&&x.value?[x.value]:[]);
   }));
-  const found=results.find(x=>x.status==='fulfilled' && x.value.length);
-  if(found)return found.value;
-  if(results.some(x=>x.status==='fulfilled'))return [];
+  if(results.some(x=>x.status==='fulfilled'))return results.flatMap(x=>x.status==='fulfilled'?x.value:[]);
   throw results.find(x=>x.status==='rejected')?.reason||Error('1337x mirrors blocked');
 }
 
@@ -891,7 +894,7 @@ function searchPlan(target,env){
   if(env.ENABLE_LIMETORRENTS!=='false') for(const q of focused.slice(0,1))
     checks.push({query:q,source:'LimeTorrents',run:()=>searchLimeTorrents(q)});
   if(env.ENABLE_1337X==='true') for(const q of focused.slice(0,1))
-    checks.push({query:q,source:'1337x',run:()=>search1337x(q)});
+    checks.push({query:q,source:'1337x',run:()=>search1337x(q,target,env)});
   if(env.ENABLE_TORRENTDOWNLOADS==='true')for(const q of focused.slice(0,1))
     checks.push({query:q,source:'TorrentDownloads',run:()=>searchTorrentDownloads(q)});
   if(env.ENABLE_SUBSPLEASE==='true' && target.type==='series')
@@ -1026,16 +1029,21 @@ async function getTarget(type, id, env) {
   }
   if (env.TMDB_API_KEY) {
     try {
-      const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id'});
+      const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id',language:'it-IT'});
       const resolved=await getJSON(`https://api.themoviedb.org/3/find/${imdb}?${params}`);
       const info=(type==='movie'?resolved.movie_results:resolved.tv_results)?.[0];
       if(info) {
         const base=type==='movie'?'movie':'tv';
-        aliases.push(info.title,info.original_title,info.name,info.original_name);
+        // Keep the main Cinemeta title first and put the localized title
+        // before generic spelling variants and less relevant countries.
+        aliases.splice(1,0,info.title||info.name);
+        aliases.push(info.original_title,info.original_name);
         const alt=await getJSON(`https://api.themoviedb.org/3/${base}/${info.id}/alternative_titles?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
         const titles=alt.titles || alt.results || [];
         // Prefer IT/EN aliases, but retain other language titles when requested by provider.
-        aliases.push(...titles.filter(x=>['IT','US','GB','FR','ES','DE','JP','KR','IN','CN','BR'].includes(x.iso_3166_1)).slice(0,12).map(x=>x.title));
+        const countries=['IT','US','GB','FR','ES','DE','JP','KR','IN','CN','BR'];
+        const preferred=countries.flatMap(country=>titles.filter(x=>x?.iso_3166_1===country).map(x=>x.title));
+        aliases.push(...unique(preferred).slice(0,12));
         if(type==='series' && !airedDate){
           try { const ep=await getJSON(`https://api.themoviedb.org/3/tv/${info.id}/season/${+m[2]}/episode/${+m[3]}?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
             if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.air_date||'')) airedDate=ep.air_date;
@@ -1048,20 +1056,21 @@ async function getTarget(type, id, env) {
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
     meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
       (Number(v.season)!==Number(m[2]) || Number(v.episode)!==Number(m[3]))));
-  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique(usable.flatMap(x=>titleVariants(x,type,year))),airedDate,sharedAirDate};
+  return {imdb,type,year,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
-  const names=unique(target.aliases.slice(0,4));
+  const names=unique(target.aliases).slice(0,4);
   const main=names[0];
   const queries=[];
   if(target.type==='movie') {
     for(const name of names) queries.push(target.year?`${name} ${target.year}`:name);
-    queries.push(main);
+    queries.push([main,target.year,'ITA'].filter(Boolean).join(' '),main);
   } else {
     const ep=`S${String(target.season).padStart(2,'0')}E${String(target.episode).padStart(2,'0')}`;
     // Both episode-code and broadcast-date release conventions must survive MAX_QUERIES.
-    const code=[`${main} ${ep}`,names[1]?`${names[1]} ${ep}`:null, `${main} ${target.season}x${String(target.episode).padStart(2,'0')}`];
+    const code=names.map(name=>name+' '+ep);
+    const alternate=main+' '+target.season+'x'+String(target.episode).padStart(2,'0');
     const date=[];
     if(target.airedDate && !target.sharedAirDate){
       const [y,m,d]=target.airedDate.split('-');
@@ -1072,8 +1081,8 @@ function makeQueries(target,env) {
     }
     // Broadcast shows often use full dates, while reality/fiction uses SxxEyy.
     const broadcastFirst=target.imdb==='tt0887984';
-    if(broadcastFirst)queries.push(...date.slice(0,2),...code,...date.slice(2));
-    else queries.push(...code.slice(0,2),...date.slice(0,1),...code.slice(2),...date.slice(1));
+    if(broadcastFirst)queries.push(...date.slice(0,2),...code.slice(0,2),alternate,...date.slice(2));
+    else queries.push(...code.slice(0,2),...date.slice(0,1),alternate,code[0]+' ITA',...code.slice(2),...date.slice(1));
     queries.push(`${main} ${target.airedDate?.slice(0,4)||''}`.trim(),main);
   }
   return unique(queries).slice(0,max);
@@ -1082,7 +1091,10 @@ function selectBroadQueries(target,queries,limit){
   if(target.type==='movie')return queries.slice(0,limit);
   const ep=queries.find(x=>/\bS\d{2}E\d{2,3}\b/i.test(x));
   const dated=queries.find(x=>/\d{1,2}\.\d{1,2}\.\d{4}|\b(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\b/i.test(x));
-  const preferred=target.imdb==='tt0887984'?[dated,ep]:[ep,dated];
+  // Most indexers get just two queries. Alternate an episode search in the
+  // second language with a date-based search on broadcast shows.
+  const alternate=queries.find(x=>x!==ep && /\bS\d{2}E\d{2,3}$/i.test(x));
+  const preferred=target.imdb==='tt0887984'?[dated,ep]:[ep,alternate,dated];
   return unique([...preferred,...queries]).slice(0,limit);
 }
 
@@ -1104,14 +1116,19 @@ export function titleVariants(name,type,year) {
 // filename, a known file selection and the maximum (not sum) of reported seeds.
 export function aggregate(entries,target,env={}) {
   const found=new Map();
+  const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
   for(const item of entries){
-    if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'')) continue;
+    if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'') || /^0+$/.test(item.hash)) continue;
     const matched=verifyRelease(item,target,env.REQUIRE_YEAR!=='false');
     if(!matched)continue;
     const hash=item.hash.toLowerCase();
     const prev=found.get(hash);
     const score=rank(item);
-    const row=prev && prev.score>=score ? prev : {...item,hash,score,tags:langTags(matched.remainder)};
+    const tags=langTags(matched.remainder);
+    // At equal quality prefer a filename with explicit language metadata.
+    // Never concatenate conflicting language claims from different indexes.
+    const keepPrevious=prev && (prev.score>score || (prev.score===score && richness(prev.tags)>=richness(tags)));
+    const row=keepPrevious ? prev : {...item,hash,score,tags};
     const sources=prev?.sources||new Set();
     if(item.source)sources.add(item.source);
     const seeders=Math.max(prev?.seeders||0,item.seeders||0);
@@ -1136,14 +1153,29 @@ export function aggregate(entries,target,env={}) {
   reserve(ita,Math.ceil(cap/4));
   reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5));
   reserve(row=>row.tags.includes('ENG?'),Math.ceil(cap/4));
+  // Keep distinct multilingual releases as a fallback without marking them ITA.
+  reserve(row=>row.tags==='MULTI?',Math.floor(cap/10));
   reserve(()=>true,cap);
   return all.filter(row=>selected.has(row));
 }
 
-export async function search(target,env={}) {
+// A single slow provider must not make AIOStreams discard the whole response.
+// Retain the original provider order even when responses arrive out of order.
+async function collectEntries(checks,deadline) {
+  const remaining=deadline-Date.now();
+  if(remaining<=0)return [];
+  const results=[];
+  let timer;
+  const complete=Promise.allSettled(checks.map(async ({run},i)=>{results[i]=await run();}));
+  try{
+    await Promise.race([complete,new Promise(resolve=>{timer=setTimeout(resolve,remaining);})]);
+    return results.flat();
+  }finally{clearTimeout(timer);}
+}
+
+export async function search(target,env={},deadline=Date.now()+6500) {
   const {checks}=searchPlan(target,env);
-  const settled=await Promise.allSettled(checks.map(x=>x.run()));
-  const entries=settled.flatMap(r=>r.status==='fulfilled'?r.value:[]);
+  const entries=await collectEntries(checks,deadline);
   const torrentStreams = aggregate(entries,target,env)
     .map(x=>({name:`DeepSearch | ${quality(x.title)}`,
       description:`${x.title}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${x.tags}`,
@@ -1445,12 +1477,17 @@ export default {
     const match=path.match(/^\/stream\/(movie|series)\/(tt\d{6,12}(?::\d+:\d+)?)\.json$/);
     if(!match) return json({error:'Not found'},404);
     try {
+      const deadline=Date.now()+6500;
       const cache=typeof caches!=='undefined' && caches?.default;
-      if(cache) { const hit=await cache.match(request); if(hit) return hit; }
+      // Do not leak old external links from a response cached before a rollout.
+      const cacheKey=new URL(request.url);
+      cacheKey.searchParams.set('v',manifest.version);
+      cacheKey.searchParams.set('mode',env.OFFICIAL_IN_STREAMS==='false'?'internal':'mixed');
+      if(cache) { const hit=await cache.match(cacheKey.href); if(hit) return hit; }
       const target=await getTarget(match[1],match[2],env);
-      const streams=target ? await search(target,env) : [];
+      const streams=target ? await search(target,env,deadline) : [];
       const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store'});
-      if(streams.length && cache && ctx.waitUntil) ctx.waitUntil(cache.put(request,res.clone()));
+      if(streams.length && cache && ctx.waitUntil) ctx.waitUntil(cache.put(cacheKey.href,res.clone()));
       return res;
     } catch {
       // Do not expose secrets or upstream errors to users.
