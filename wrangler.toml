@@ -4,7 +4,7 @@ compatibility_date = "2026-11-01"
 workers_dev = true
 
 # Preserve additional dashboard variables across Workers Builds deployments.
-# ADDON_TOKEN must be configured privately as a Worker secret.
+# Require the private access token before promoting a new Worker.
 keep_vars = true
 
 [vars]
@@ -52,3 +52,6 @@ ENABLE_YTS_OFFICIAL = "false"
 MAX_PROVIDER_REQUESTS = "44"
 MAX_CUSTOM_FEEDS_PER_REQUEST = "16"
 MAX_JSON_FEEDS_PER_REQUEST = "8"
+
+[secrets]
+required = ["DEEPSEARCH_TOKEN"]

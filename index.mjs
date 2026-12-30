@@ -1403,7 +1403,7 @@ export default {
     const url=new URL(request.url);
     if(request.method==='OPTIONS') return json({},200,{'Access-Control-Allow-Methods':'GET,OPTIONS'});
     if(request.method!=='GET') return json({error:'Method not allowed'},405);
-    const token=String(env.ADDON_TOKEN||'').trim();
+    const token=String(env.DEEPSEARCH_TOKEN||'').trim() || String(env.ADDON_TOKEN||'').trim();
     // A secret path is mandatory: no public uncontrolled scanning endpoint.
     if(!token) return json({error:'ADDON_TOKEN not configured'},503);
     const routePrefix='/'+encodeURIComponent(token);

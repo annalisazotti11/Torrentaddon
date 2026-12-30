@@ -29,3 +29,13 @@ test('compact Italian, high resolution Italian and English survive truncation',(
 test('invalid hashes and unrelated films remain excluded',()=>{
  assert.deepEqual(aggregate([row(1,'ITA',{hash:'invalid'}),row(2,'ENG',{title:'Example 7 2021'})],movie),[]);
 });
+import worker from './index.mjs';
+test('prefer the Worker secret, allow legacy config only as fallback and fail closed',async()=>{
+ const status=async(path,env)=>(await worker.fetch(new Request('https://example.test/'+path+'/health'),env,{})).status;
+ const both={DEEPSEARCH_TOKEN:'primary',ADDON_TOKEN:'legacy'};
+ assert.equal(await status('primary',both),200);
+ assert.equal(await status('legacy',both),404);
+ assert.equal(await status('legacy',{ADDON_TOKEN:'legacy'}),200);
+ assert.equal(await status('primary',{}),503);
+ assert.equal(await status('primary2',both),404);
+});
