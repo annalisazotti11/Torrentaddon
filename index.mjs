@@ -2,8 +2,9 @@
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
+import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.2.0',
+  id: 'org.deepsearch.personale', version: '1.3.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -1161,30 +1162,55 @@ export function aggregate(entries,target,env={}) {
 
 // A single slow provider must not make AIOStreams discard the whole response.
 // Retain the original provider order even when responses arrive out of order.
-async function collectEntries(checks,deadline) {
+async function collectEntries(checks,deadline,onBatch) {
   const remaining=deadline-Date.now();
   if(remaining<=0)return [];
   const results=[];
   let timer;
-  const complete=Promise.allSettled(checks.map(async ({run},i)=>{results[i]=await run();}));
+  const complete=Promise.allSettled(checks.map(async ({run},i)=>{
+    results[i]=await run();
+    if(Array.isArray(results[i]))onBatch?.(results[i]);
+  }));
   try{
     await Promise.race([complete,new Promise(resolve=>{timer=setTimeout(resolve,remaining);})]);
     return results.flat();
   }finally{clearTimeout(timer);}
 }
 
-export async function search(target,env={},deadline=Date.now()+6500) {
+// AIO Custom combines language flags with the parsed filename. Strip conflicting
+// language hints only in the release suffix, never in the title or actual file.
+function audioFilename(title,summary) {
+  const start=title.search(/\b(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}|(?:19|20)\d{2}|(?:2160|1080|720|480)p)\b/i);
+  if(start<0||!summary.audio.length||summary.audio.includes('und'))return title;
+  const suffix=title.slice(start)
+    .replace(/(?<![a-z0-9])(?:ita(?:lian[oa]?)?|eng(?:lish)?|multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'')
+    .replace(/([_ .])[_ .]+/g,'$1').replace(/[ ._-]+$/,'');
+  return title.slice(0,start)+suffix;
+}
+
+export async function search(target,env={},deadline=Date.now()+6500,probe=beginInspection(env,deadline),report={}) {
   const {checks}=searchPlan(target,env);
-  const entries=await collectEntries(checks,deadline);
-  const torrentStreams = aggregate(entries,target,env)
-    .map(x=>({name:`DeepSearch | ${quality(x.title)}`,
-      description:`${x.title}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${x.tags}`,
+  const matches=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
+  const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
+  const found=aggregate(entries,target,env);
+  const inspection=await probe?.finish().catch(()=>null);
+  report.status=inspection?.status??'off';
+  const torrentStreams = found.map(x=>{
+    const hit=inspection?.results.get(x.hash);
+    const summary=hit&&(!hit.multi||x.fileIdx===undefined||x.fileIdx===hit.fileId)?hit.summary:null;
+    const labels=summary?trackLabels(summary,x.source):null;
+    const filename=summary?audioFilename(x.title,summary):x.title;
+    const description=summary?x.title.replace(/[\u{1F1E6}-\u{1F1FF}]/gu,''):x.title;
+    return {name:`DeepSearch | ${quality(x.title)}`,
+      description:`${description}\n${[...x.sources].join(' + ')} · ${x.size?(x.size/(1024**3)).toFixed(2)+' GB · ':''}${x.seeders} seed · ${labels?.text??x.tags}`,
       infoHash:x.hash,
       ...(x.fileIdx!==undefined?{fileIdx:x.fileIdx}:{}),
-      behaviorHints:{filename:x.title,seeders:x.seeders,indexer:x.source,
+      behaviorHints:{filename,seeders:x.seeders,indexer:labels?.indexer??x.source,
+        ...(summary?{deepSearchTracks:summary}:{}),
         ...(x.size!==undefined?{folderSize:x.size}:{}),
         ...(x.published && !Number.isNaN(Date.parse(String(x.published)))?{publishDate:new Date(x.published).toISOString()}:{}),
-      }}));
+      }};
+  });
   if(env.OFFICIAL_IN_STREAMS==='false')return torrentStreams;
   const handVerified=officialStreamsForTarget(target,env);
   const located=env.WATCHMODE_API_KEY && env.ENABLE_WATCHMODE!=='false'
@@ -1483,10 +1509,16 @@ export default {
       const cacheKey=new URL(request.url);
       cacheKey.searchParams.set('v',manifest.version);
       cacheKey.searchParams.set('mode',env.OFFICIAL_IN_STREAMS==='false'?'internal':'mixed');
+      cacheKey.searchParams.set('tracks',tracksEnabled(env)?'on':'off');
       if(cache) { const hit=await cache.match(cacheKey.href); if(hit) return hit; }
-      const target=await getTarget(match[1],match[2],env);
-      const streams=target ? await search(target,env,deadline) : [];
-      const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store'});
+      const probe=beginInspection(env,deadline),report={};
+      let streams;
+      try{
+        const target=await getTarget(match[1],match[2],env);
+        streams=target ? await search(target,env,deadline,probe,report) : [];
+      }finally{probe?.stop();}
+      const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store',
+        'X-DeepSearch-Tracks':report.status??'skipped'});
       if(streams.length && cache && ctx.waitUntil) ctx.waitUntil(cache.put(cacheKey.href,res.clone()));
       return res;
     } catch {

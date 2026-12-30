@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {search, diagnose, verifyRelease, hashFrom, manifest} from '../index.mjs';
+import {search, diagnose, verifyRelease, hashFrom, manifest} from './index.mjs';
 const HASH='0123456789abcdef0123456789abcdef01234567';
 const H2='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const target={imdb:'tt1727587',type:'movie',year:2010,aliases:['Sintel'],season:0,episode:0,airedDate:null};
@@ -14,7 +14,7 @@ async function runSource(flag, route, response, expected='Sintel.2010.1080p.BluR
  assert.ok(streams[0].description.includes(expected));
  return streams[0];
 }
-assert.equal(manifest.version,'0.3.0');
+assert.equal(manifest.version,'1.3.0');
 assert.equal(hashFrom({infoHash:'0'.repeat(40)}),null);
 await runSource('ENABLE_APIBAY','apibay.org',json([
   {id:'1',name:'Sintel.2010.1080p.BluRay.mkv',info_hash:HASH,seeders:'15',size:'4200000000'},

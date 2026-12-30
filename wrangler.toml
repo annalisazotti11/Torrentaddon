@@ -38,6 +38,8 @@ ENABLE_BITSEARCH_WEB = "true"
 ENABLE_BITTORRENTED = "true"
 ENABLE_RARBG_SEARCH = "true"
 ENABLE_TORBOX_SEARCH = "true"
+ENABLE_TRACK_PROBE = "true"
+TRACK_PROBE_LIMIT = "2"
 ENABLE_TSP_SEARCH = "true"
 
 # v1.0.0 expanded public torrent-source adapters

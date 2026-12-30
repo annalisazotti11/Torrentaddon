@@ -1,0 +1,216 @@
+import {parseMatroskaTracks} from './matroska.mjs';
+import {locateMoov,parseMp4Tracks} from './mp4.mjs';
+
+// TorBox only. The client cannot supply a URL or select a library item by ID.
+// Never return temporary links, API responses, track names, or exception messages.
+const api='https://api.torbox.app/v1/api/torrents/';
+const cdn=/^(?:[a-z0-9-]+\.)+(?:tb-cdn\.(?:cx|io|pw|sh|st|to|earth)|torbox\.app)$/i;
+const isId=n=>Number.isSafeInteger(n)&&n>=0;
+const video=/\.(?:mkv|webm|mp4|m4v)$/i;
+const baseName=f=>String(f?.short_name||f?.name||'').split(/[\\/]/).at(-1);
+const videoFile=f=>video.test(baseName(f)) && !/(?:^|[\W_])(?:sample|trailer|extras?|preview|bonus|featurette)(?:[\W_]|$)/i.test(f.name||baseName(f));
+const langCodes={
+  it:'it',ita:'it',en:'en',eng:'en',ger:'de',deu:'de',de:'de',fra:'fr',fre:'fr',fr:'fr',
+  spa:'es',es:'es',por:'pt',pt:'pt',jpn:'ja',ja:'ja',kor:'ko',ko:'ko',zho:'zh',chi:'zh',
+  zh:'zh',rus:'ru',ru:'ru',ukr:'uk',uk:'uk',ara:'ar',ar:'ar',hin:'hi',hi:'hi',pol:'pl',
+  pl:'pl',dut:'nl',nld:'nl',nl:'nl',tur:'tr',tr:'tr',swe:'sv',sv:'sv',
+  dan:'da',da:'da',nor:'no',no:'no',fin:'fi',fi:'fi',ell:'el',gre:'el',el:'el',
+  ces:'cs',cze:'cs',cs:'cs',hun:'hu',hu:'hu',rum:'ro',ron:'ro',ro:'ro'
+};
+const flags={it:'🇮🇹',en:'🇬🇧',de:'🇩🇪',fr:'🇫🇷',es:'🇪🇸',pt:'🇵🇹',ja:'🇯🇵',ko:'🇰🇷',zh:'🇨🇳',ru:'🇷🇺',uk:'🇺🇦',ar:'🇸🇦',hi:'🇮🇳',pl:'🇵🇱',nl:'🇳🇱',tr:'🇹🇷',sv:'🇸🇪',da:'🇩🇰',no:'🇳🇴',fi:'🇫🇮',el:'🇬🇷',cs:'🇨🇿',hu:'🇭🇺',ro:'🇷🇴'};
+export function languageSummary(tracks) {
+  if (!Array.isArray(tracks)) return null;
+  const audio=new Set(), subtitles=new Set(), forced=new Set(), commentary=new Set();
+  for(const t of tracks){
+    const raw=String(t.language||'und').toLowerCase().split('-')[0];
+    const code=Object.hasOwn(langCodes,raw)?langCodes[raw]:/^[a-z]{2,3}$/.test(raw)?raw:'und';
+    if(t.type==='subtitle'){
+      const partial=t.forced||/\b(?:forced|forzat[ioe]|signs?\s*(?:&|and|\+)\s*songs?|signs? only|songs? only|solo cartelli)\b/i.test(t.name);
+      (partial?forced:subtitles).add(code);
+    }else if(t.type==='audio'){
+      (/\b(?:commentary|commento|commentaire|kommentar)\b/i.test(t.name)?commentary:audio).add(code);
+    }
+  }
+  return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary]};
+}
+// Do not turn a subtitle into a dub. AIOStreams' Custom parser imports flags
+// as AUDIO only. The indexer label lets the SEL filter recognise non-forced subs.
+export function trackLabels(summary,source) {
+  const {audio,subtitles,forced}=summary;
+  const codes=a=>a.map(c=>c.toUpperCase()).join('/');
+  const parts=['Audio '+(codes(audio)||'—')];
+  if(subtitles.length)parts.push('Sub '+codes(subtitles));
+  if(forced.length)parts.push('Forced '+codes(forced));
+  const indexer=[source||'DeepSearch'];
+  for(const code of ['it','en'])if(subtitles.includes(code))indexer.push('Sub '+code.toUpperCase());
+  return {text:parts.join(' · ')+' '+audio.map(c=>flags[c]).filter(Boolean).join(''),
+    indexer:indexer.join(' · ')};
+}
+
+function keyFor(env) {
+  return env.ENABLE_TRACK_PROBE==='true' ? String(env.TORBOX_TRACKS_API_KEY||env.TORBOX_SEARCH_API_KEY||'').trim() : '';
+}
+export const tracksEnabled=env=>Boolean(keyFor(env));
+
+class ProbeError extends Error {}
+function fail(code) { throw new ProbeError(code); }
+async function readBytes(res,cap) {
+  if(!res.body || Number(res.headers.get('content-length'))>cap){
+    await res.body?.cancel(); fail('length');
+  }
+  const reader=res.body.getReader(), chunks=[];
+  let total=0;
+  try {
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      total+=value.byteLength;
+      if(total>cap){await reader.cancel();fail('length');}
+      chunks.push(value);
+    }
+  } finally {reader.releaseLock();}
+  if(chunks.length===1)return chunks[0];
+  const bytes=new Uint8Array(total);
+  let pos=0;
+  for(const chunk of chunks){bytes.set(chunk,pos);pos+=chunk.byteLength;}
+  return bytes;
+}
+async function torbox(path,key,signal,params) {
+  const url=new URL(api+path);
+  for(const [k,v] of Object.entries(params))url.searchParams.set(k,String(v));
+  const headers={Accept:'application/json'};
+  // TorBox requestdl requires the token in a query parameter. Never follow
+  // a redirect from either API endpoint and never propagate the token to a CDN.
+  if(path==='requestdl')url.searchParams.set('token',key);
+  else headers.Authorization='Bearer '+key;
+  const res=await fetch(url.href,{headers,signal,redirect:'manual',cache:'no-store'});
+  if(!res.ok){await res.body?.cancel();fail(path+'-'+res.status);}
+  const raw=await readBytes(res,path==='mylist'?10*1024*1024:16384);
+  const payload=JSON.parse(new TextDecoder().decode(raw));
+  if(payload.success===false||!payload.data)fail(path+'-unavailable');
+  return payload.data;
+}
+async function range(url,start,amount,size,signal) {
+  const end=Math.min(start+amount,size)-1;
+  if(!isId(start)||end<start||end-start>=1048576)fail('range-invalid');
+  const res=await fetch(url,{headers:{Range:'bytes='+start+'-'+end,'Accept-Encoding':'identity'},
+    signal,redirect:'manual',cache:'no-store'});
+  const expected='bytes '+start+'-'+end+'/'+size;
+  if(res.status!==206||res.headers.get('content-range')?.toLowerCase()!==expected){
+    await res.body?.cancel();fail('range-'+res.status);
+  }
+  const bytes=await readBytes(res,end-start+1);
+  if(bytes.length!==end-start+1)fail('range-short');
+  return bytes;
+}
+export async function inspectFile(item,key,signal) {
+  const {id,file}=item;
+  if(!isId(id)||!isId(file.id)||!isId(file.size)||file.size<1||!videoFile(file))fail('file');
+  const link=await torbox('requestdl',key,signal,{torrent_id:id,file_id:file.id,redirect:false});
+  if(typeof link!=='string')fail('link');
+  const url=new URL(link);
+  if(url.protocol!=='https:'||url.port||url.username||url.password||!cdn.test(url.hostname))fail('cdn');
+  const head=await range(url.href,0,65536,file.size,signal);
+  let rows;
+  if(/\.(mkv|webm)$/i.test(baseName(file))){
+    rows=parseMatroskaTracks(head);
+    if(!rows&&file.size>head.length&&head[0]===0x1a&&head[1]===0x45&&head[2]===0xdf&&head[3]===0xa3){
+      const rest=await range(url.href,head.length,196608,file.size,signal);
+      const full=new Uint8Array(head.length+rest.length);
+      full.set(head);full.set(rest,head.length);
+      rows=parseMatroskaTracks(full);
+    }
+  }else{
+    const hit=locateMoov(head,file.size);
+    if(hit && (hit.size??0)<=1048576){
+      if(hit.size!==null&&hit.offset+hit.size<=head.length)rows=parseMp4Tracks(head);
+      else rows=parseMp4Tracks(await range(url.href,hit.offset,hit.size??1048576,file.size,signal));
+    }
+  }
+  if(!rows)fail('metadata');
+  return languageSummary(rows);
+}
+
+export function selectFile(torrent,entry,match) {
+  if(!isId(torrent.id)||torrent.download_present!==true||torrent.download_finished!==true||
+    !Array.isArray(torrent.files)||torrent.files.length>2500||
+    String(torrent.hash).toLowerCase()!==entry.hash.toLowerCase())return null;
+  const videos=torrent.files.filter(f=>f&&isId(f.id)&&isId(f.size)&&f.size&&videoFile(f));
+  const exact=videos.filter(f=>match(baseName(f)));
+  // Never apply one episode's tracks to an ambiguous pack, sample, or sibling.
+  if(exact.length!==1)return null;
+  const file=exact[0];
+  if(videos.length>1&&entry.fileIdx!==undefined&&entry.fileIdx!==file.id)return null;
+  return {id:torrent.id,file,multi:videos.length>1};
+}
+
+// Only non-sensitive language codes are memoized. A hash lookup is performed
+// against the current account's completed files before consulting this map.
+const memo=new Map();
+function remember(id,value) {
+  if(memo.size>=256)memo.delete(memo.keys().next().value);
+  memo.set(id,{value,until:Date.now()+86400000});
+}
+
+export function beginInspection(env,deadline) {
+  const key=keyFor(env);
+  if(!key||deadline<=Date.now())return null;
+  const controller=new AbortController();
+  const {signal}=controller;
+  const results=new Map(), pending=new Map(), started=new Set();
+  let ready,closed=false,state='pending',attempts=0;
+  const limit=Math.min(4,Math.max(1,Math.floor(+env.TRACK_PROBE_LIMIT||2)));
+  const jobs=[];
+  function error(e){
+    if(!closed)state=e instanceof ProbeError?e.message:signal.aborted?'timeout':'unavailable';
+  }
+  function consider(row,match) {
+    if(closed||signal.aborted||!row?.hash||typeof row.hash!=='string')return;
+    const hash=row.hash.toLowerCase();
+    if(started.has(hash)||!/^[a-f0-9]{40}$/.test(hash))return;
+    if(!ready){if(pending.size<4096)pending.set(hash,row);return;}
+    const t=ready.get(hash);
+    if(!t||!match(row.title))return;
+    const item=selectFile(t,row,match);
+    if(!item){if(state==='ready')state='unavailable-file';return;}
+    const cacheId=[hash,item.file.id,item.file.size].join(':');
+    const cached=memo.get(cacheId);
+    const save=summary=>results.set(hash,{summary,fileId:item.file.id,multi:item.multi});
+    if(cached?.until>Date.now()){
+      started.add(hash);save(cached.value);return;
+    }
+    if(attempts>=limit)return;
+    started.add(hash);attempts++;
+    jobs.push(inspectFile(item,key,signal).then(summary=>{
+      if(!closed){remember(cacheId,summary);save(summary);}
+    }).catch(error));
+  }
+  let check;
+  const catalog=torbox('mylist',key,signal,{limit:1000,offset:0}).then(list=>{
+    if(closed||signal.aborted)return;
+    if(!Array.isArray(list))fail('mylist-invalid');
+    ready=new Map();
+    for(const t of list)if(t?.hash)ready.set(String(t.hash).toLowerCase(),t);
+    state='ready';
+    for(const row of pending.values())consider(row,check);
+    pending.clear();
+  }).catch(error);
+  const stop=()=>{closed=true;controller.abort();pending.clear();ready?.clear();};
+  return {
+    add(rows,match){
+      check=match;
+      for(const row of rows||[])consider(row,match);
+    },
+    async finish(){
+      let timer;
+      const time=Math.max(0,deadline-Date.now());
+      if(time && (pending.size||jobs.length)){
+        const complete=catalog.then(()=>Promise.allSettled(jobs));
+        await Promise.race([complete,new Promise(resolve=>{timer=setTimeout(resolve,Math.min(time,2500));})]);
+        clearTimeout(timer);
+      }
+      stop();
+      return {results,status:results.size?'verified-'+results.size:attempts&&state==='ready'?'timeout':state};
+    },stop
+  };
+}

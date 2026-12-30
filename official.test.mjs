@@ -5,8 +5,8 @@ const base='https://example.workers.dev/unit-secret';
 const target={type:'series',imdb:'tt0887984',aliases:['Le Iene'],airedDate:'2026-11-12',season:49,episode:8};
 const env={ADDON_TOKEN:'unit-secret',ENABLE_KNABEN:'false',ENABLE_EZTV:'false',ENABLE_YTS:'false',ENABLE_RARBG:'false',ENABLE_TORLOCK:'false',ENABLE_BITSEARCH:'false',ENABLE_APIBAY:'false',ENABLE_TORRENTSCSV:'false',ENABLE_TORRENTPROJECT:'false',ENABLE_NYAA:'false',ENABLE_UINDEX:'false',ENABLE_MAGNETZ:'false',ENABLE_BT4G:'false'};
 
-test('v0.7 keeps the same addon ID and stream protocol',()=>{
-  assert.equal(manifest.id,'org.deepsearch.personale');assert.equal(manifest.version,'0.7.0');
+test('worker keeps the same addon ID and stream protocol',()=>{
+  assert.equal(manifest.id,'org.deepsearch.personale');assert.equal(manifest.version,'1.3.0');
   assert.deepEqual(manifest.resources,['stream']);
 });
 test('16 searchable official services and channels, including free Italian networks',()=>{

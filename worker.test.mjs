@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import addon,{manifest, hashFrom,verifyRelease,search} from '../src/index.mjs';
+import addon,{manifest, hashFrom,verifyRelease,search} from './index.mjs';
 const H='0123456789abcdef0123456789abcdef01234567';
 const movie={type:'movie',year:2022,aliases:['The Example','Esempio'],season:0,episode:0};
 const series={type:'series',year:2022,aliases:['The Example'],season:1,episode:2};
@@ -34,7 +34,8 @@ test('search deduplicates same infoHash, produces AIOStreams-compatible P2P stre
     const u=String(req);
     const item={title:'The.Example.2022.2160p.BluRay.REMUX.ITA',infohash:H,size:7500000000,seeders:42};
     if(u.includes('knaben')) return new Response(JSON.stringify({hits:[item]}));
-    return new Response(JSON.stringify({results:[item]}));
+    if(u.includes('apibay.org'))return Response.json([{...item,info_hash:H,name:item.title}]);
+    return Response.json({});
   };
   try{
     const streams=await search(movie,{MAX_QUERIES:'1'});
