@@ -31,6 +31,7 @@ function fixture(t,number,{count=16,subtitles=[row()],translate}={}) {
     CAPTION_JOBS:{async send(body,options){queue.push({body:structuredClone(body),options});}},
     AI:{async run(model,options){
       prompts.push({model,options});
+      if(options.text)return {translated_text:translate?null:'Ciao'};
       const lines=JSON.parse(options.messages.find(m=>m.role==='user').content);
       const output=Object.fromEntries(Object.entries(lines).map(([key,text])=>
         [key,italian(Number(text.match(/\d+/)[0]))]));
@@ -171,12 +172,16 @@ for (const [number,stage,translate] of [
 ]) test('failed translation publishes no subtitle or provider details at '+stage,async t=>{
   const f=fixture(t,number,{translate});
   await processCaptions(f.job,f.env);
+  if(stage==='alignment'){
+    assert.equal((await f.status()).pending,16);
+    await processCaptions(f.queue.shift().body,f.env);
+  }
   const status=await f.status();
   assert.equal(status.state,'failed');
   assert.equal(status.stage,stage);
   assert.deepEqual(await (await f.route()).json(),{subtitles:[]});
   assert.equal([...f.files.keys()].some(k=>k.startsWith('caption-srt-')),false);
-  assert.doesNotMatch(JSON.stringify([...f.files]),/synthetic-key|appointment|strem\.io/);
+  assert.doesNotMatch(JSON.stringify([...f.files].filter(([key])=>!key.startsWith('caption-work-'))),/synthetic-key|appointment|strem\.io/);
   assert.equal(f.queue.length,0);
 });
 
@@ -197,4 +202,25 @@ test('disabled and malformed routes do not start a job or return a private value
   assert.deepEqual(await (await f.route()).json(),{subtitles:[]});
   await processCaptions(f.job,f.env);
   assert.equal(f.requests.length+f.queue.length+f.prompts.length,0);
+});
+
+test('one bad key is repaired individually with timecodes and other lines intact',async t=>{
+  const f=fixture(t,7654110,{translate:out=>({...out,c8:''})});
+  const run=f.env.AI.run;
+  f.env.AI.run=async(model,options)=>{
+    if(!options.text)return run(model,options);
+    assert.equal(options.text,'We have an appointment for day 8.');
+    return {translated_text:'Abbiamo un appuntamento per il giorno otto.'};
+  };
+  await processCaptions(f.job,f.env);
+  assert.equal((await f.status()).pending,1);
+  assert.equal((await (await f.route()).json()).subtitles.length,0);
+  await processCaptions(f.queue.shift().body,f.env);
+  assert.equal((await f.status()).state,'ready');
+  const sub=(await (await f.route()).json()).subtitles[0];
+  const r=await serveSrt(new Request(sub.url),f.env,sub.id.slice('it-auto-'.length));
+  const decoded=parseCaptions(new Uint8Array(await r.arrayBuffer()));
+  assert.equal(decoded[8].text.replace(/\s+/g,' '),'Abbiamo un appuntamento per il giorno otto.');
+  assert.equal(decoded[9].start,f.source[9].start);
+  assert.equal(decoded[9].text,italian(9));
 });

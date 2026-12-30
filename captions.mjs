@@ -1,5 +1,5 @@
 import {englishSource} from './caption-source.mjs';
-import {cueGroups,translateGroup,isItalian} from './caption-translate.mjs';
+import {cueGroups,translateGroup,isItalian,repairCue} from './caption-translate.mjs';
 import {renderSrt} from './caption-codec.mjs';
 
 const day=86400, ttl=14*day, groupCount=12;
@@ -82,8 +82,8 @@ export async function subtitleRoute(path,env,origin){
   if(m[1]==='caption-status'){
     if(!active(env))return json({state:'off'});
     const info=await stateOf(env.TRACK_CACHE,await keyFor(type,id));
-    const {state='idle',done,total,sourceCues,firstMs,lastMs,stage}=info||{};
-    return json({state,done,total,sourceCues,firstMs,lastMs,stage});
+    const {state='idle',done,total,sourceCues,firstMs,lastMs,stage,pending}=info||{};
+    return json({state,done,total,sourceCues,firstMs,lastMs,stage,pending});
   }
   const info=await requestTrack(type,id,env,origin,true);
   return json({subtitles:info.sub?[info.sub]:[]},200,{'X-DeepSearch-Captions':info.state});
@@ -93,7 +93,7 @@ export async function subtitleRoute(path,env,origin){
 // number of network calls and checkpoint only in the private KV namespace.
 export async function processCaptions(job,env){
   const {type,id,step=0}=job;
-  if(!active(env)||!valid(type,id)||!Number.isSafeInteger(step)||step<0||step>15)return;
+  if(!active(env)||!valid(type,id)||!Number.isSafeInteger(step)||step<0||step>128)return;
   const key=await keyFor(type,id),kv=env.TRACK_CACHE;
   const previous=await stateOf(kv,key);
   if(previous?.state==='ready'||(!step&&previous))return;
@@ -122,19 +122,34 @@ export async function processCaptions(job,env){
     const {groups,times,translated}=snapshot;
     total=groups.length;sourceCues=times.length;done=translated.length;
     stage='model';
-    const end=Math.min(done+groupCount,total);
-    for(let n=done;n<end;n+=3){
-      const parts=await Promise.all(groups.slice(n,Math.min(end,n+3)).map(lines=>translateGroup(env.AI,lines)));
-      translated.push(...parts);
-      done=translated.length;
+    const fixes=snapshot.fixes||[];
+    if(fixes.length){
+      stage='repair';
+      const batch=fixes.splice(0,34);
+      for(let n=0;n<batch.length;n+=4){
+        await Promise.all(batch.slice(n,n+4).map(async([block,item])=>{
+          translated[block][item]=await repairCue(env.AI,groups[block][item]);
+        }));
+      }
+    }else{
+      const end=Math.min(done+groupCount,total);
+      for(let n=done;n<end;n+=3){
+        const parts=await Promise.all(groups.slice(n,Math.min(end,n+3)).map(lines=>translateGroup(env.AI,lines,0,true)));
+        for(const part of parts){
+          part.forEach((value,i)=>{if(!value)fixes.push([translated.length,i]);});
+          translated.push(part);
+        }
+        done=translated.length;
+      }
     }
-    if(done<total){
+    snapshot.fixes=fixes;
+    if(done<total||fixes.length){
       stage='checkpoint';
       const ticket=crypto.randomUUID();
       snapshot.step=step+1;
       await save(kv,'caption-work-'+ticket,snapshot,3600);
-      await save(kv,key,{state:'translating',done,total,sourceCues},1800);
-      await env.CAPTION_JOBS.send({kind:'it-captions',type,id,step:step+1,ticket},{delaySeconds:4});
+      await save(kv,key,{state:'translating',done,total,sourceCues,...(fixes.length?{stage:'repair',pending:fixes.length}:{})},1800);
+      await env.CAPTION_JOBS.send({kind:'it-captions',type,id,step:step+1,ticket},{delaySeconds:2});
     }else{
       stage='validation';
       const lines=translated.flat();

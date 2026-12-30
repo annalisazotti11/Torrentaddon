@@ -19,13 +19,21 @@ export function cueGroups(cues){
   return groups;
 }
 const normalize=s=>s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
-export function checkedOutput(value,lines){
-  let out=value?.choices?.[0]?.message?.content??value?.response??value;
+function decode(value){
+  const payload=value?.result??value;
+  let out=payload?.choices?.[0]?.message?.content??payload?.response??payload;
+  if(Array.isArray(out)&&out.length===1&&typeof out[0]?.text==='string')out=out[0].text;
   if(typeof out==='string'){
     const raw=out.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
     if(raw.length>24000)return null;
     try{out=JSON.parse(raw);}catch{return null;}
   }
+  if(out&&typeof out==='object'&&Object.keys(out).length===1&&
+    typeof Object.values(out)[0]==='object')out=Object.values(out)[0];
+  return out;
+}
+export function checkedOutput(value,lines){
+  const out=decode(value);
   if(!out||Array.isArray(out)||typeof out!=='object'||Object.keys(out).length!==lines.length)return null;
   const result=[];
   let same=0,prose=0;
@@ -42,7 +50,7 @@ export function checkedOutput(value,lines){
   }
   return prose>=5&&same>prose*.6?null:result;
 }
-export async function translateGroup(ai,lines,depth=0){
+export async function translateGroup(ai,lines,depth=0,repair=false){
   const values=Object.fromEntries(lines.map((line,i)=>['c'+i,line]));
   const messages=[{role:'system',content:system},{role:'user',content:JSON.stringify(values)}];
   let value;
@@ -56,6 +64,19 @@ export async function translateGroup(ai,lines,depth=0){
   }
   const clean=checkedOutput(value,lines);
   if(clean)return clean;
+  if(repair){
+    // Retain a keyed response only when every key belongs to this batch.
+    // Unknown keys can indicate the model started numbering at one.
+    const decoded=decode(value);
+    const safe=decoded&&!Array.isArray(decoded)&&typeof decoded==='object'&&
+      Object.hasOwn(decoded,'c0')&&Object.keys(decoded).every(k=>Object.hasOwn(values,k));
+    return lines.map((line,i)=>{
+      if(!safe)return null;
+      const item=checkedOutput({c0:decoded['c'+i]},[line])?.[0];
+      if(!item||line.length>20&&normalize(item)===normalize(line))return null;
+      return item;
+    });
+  }
   if(depth===0&&lines.length>1){
     const mid=Math.ceil(lines.length/2);
     return [...await translateGroup(ai,lines.slice(0,mid),1),...await translateGroup(ai,lines.slice(mid),1)];
@@ -70,4 +91,15 @@ export function isItalian(lines){
   const it=words.filter(w=>/^(?:io|tu|lui|lei|noi|voi|loro|sono|era|un|una|il|lo|le|gli|che|non|di|con|per|un|come|questo|cosa|ho|abbiamo|sei|mi|ti|ci|della|anche|fatto|va|sì|è|ma|hai|sto|al|alla|si|suo|perché|bene|più|così|fare)$/.test(w)).length;
   const en=words.filter(w=>/^(?:i|am|you|he|she|we|they|an|the|not|of|with|for|was|were|that|this|what|have|got|our|don|are|just|how|his|her|your|and|my|but|can|all|would|do|is|it|incredibly|like|yes|from|because)$/.test(w)).length;
   return it>=Math.max(4,words.length*.043)&&it>en*1.25;
+}
+
+// Independent single-cue translation. There is no model-generated index here,
+// so an isolated missing line can never move the rest of the subtitles.
+export async function repairCue(ai,line){
+  if(line==='[music]')return '[musica]';
+  const data=await ai.run('@cf/meta/m2m100-1.2b',{text:line,source_lang:'en',target_lang:'it'});
+  const text=data?.translated_text??data?.result?.translated_text;
+  const fixed=checkedOutput({c0:text},[line])?.[0];
+  if(!fixed)throw new Error('incomplete');
+  return fixed;
 }
