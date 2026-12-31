@@ -8,7 +8,7 @@ import {
 const hash='0123456789abcdef0123456789abcdef01234567';
 const target={imdb:'tt0887984',type:'series',year:1997,aliases:['Le Iene','Le Iene Show'],season:30,episode:1,airedDate:'2026-09-24'};
 test('v1 API and same addon ID, wide catalog with safe optional key status',()=>{
- assert.equal(manifest.version,'1.6.0');
+ assert.equal(manifest.version,'1.7.0');
  assert.equal(manifest.id,'org.deepsearch.personale');
  const data=sourceCatalog({TORBOX_SEARCH_API_KEY:'MY_KEY',MAX_CUSTOM_FEEDS_PER_REQUEST:'1000',
  TORZNAB_FEEDS:JSON.stringify([{name:'Jackett',url:'https://jackett.example/api',apikey:'TOP_SECRET'}])});

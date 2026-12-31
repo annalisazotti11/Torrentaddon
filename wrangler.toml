@@ -10,6 +10,7 @@ keep_vars = true
 
 [vars]
 ENABLE_AUTO_SUBS = "true"
+ENABLE_ITALIAN_EXPANSION = "true"
 ENABLE_KNABEN = "true"
 ENABLE_EZTV = "true"
 ENABLE_YTS = "true"

@@ -9,7 +9,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.6.0',
+  id: 'org.deepsearch.personale', version: '1.7.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -766,10 +766,17 @@ export function parse1337xListing(html){
 }
 async function search1337x(q,target,env){
   const mirrors=['1337x.to','1337x.st','1337x.gd'];
+  // Share one detail budget across the mirrors. Their listings often
+  // contain the same rows, which would otherwise consume up to nine calls.
+  const details=new Set();
   const results=await Promise.allSettled(mirrors.map(async host=>{
     const html=await getHTML(`https://${host}/search/${encodeURIComponent(safeQuery(q))}/1/`);
-    // Spend the same three detail requests on matching episodes/movies.
-    const rows=parse1337xListing(html).filter(row=>verifyRelease(row,target,env.REQUIRE_YEAR!=='false')).slice(0,3);
+    const rows=parse1337xListing(html).filter(row=>verifyRelease(row,target,env.REQUIRE_YEAR!=='false'))
+      .filter(row=>{
+        if(details.size>=3 || details.has(row.path))return false;
+        details.add(row.path);
+        return true;
+      });
     if(!rows.length){if(/<tbody/i.test(html))return [];throw Error('1337x listing unavailable');}
     const hits=await Promise.allSettled(rows.map(async row=>{
       const detail=await getHTML(`https://${host}${row.path}`);
@@ -877,6 +884,39 @@ async function searchCustomJSON(q,feed){
   return records.map(x=>fromResult(x,'JSON: '+String(feed.name||u.hostname).slice(0,40))).filter(Boolean);
 }
 
+// Supplement an index's original query, never replace it. A localized title
+// is a search term only: language evidence still comes from each result.
+function italianLookups(target, queries, checks, env) {
+  if (env.ENABLE_ITALIAN_EXPANSION !== 'true' || queries.length < 2) return [];
+  const [main] = target.aliases;
+  const valid = name => typeof name === 'string' && normal(name).length >= 2 &&
+    !/[\r\n]|:\/\/|magnet:\?/i.test(name) && target.aliases.includes(name);
+  if (!valid(main)) return [];
+  const localized = [target.italianName, ...(target.italianAliases || [])]
+    .find(name => valid(name) && normal(name) !== normal(main));
+  const title = (localized || main).trim();
+  const series = target.type === 'series';
+  const pad = n => String(n).padStart(2, '0');
+  const suffix = series ? 'S'+pad(target.season)+'E'+pad(target.episode) : target.year;
+  const hint = localized ? '' : 'ITA';
+  const query = [title, suffix, hint].filter(Boolean).join(' ');
+  const alt = series ? [title, target.season+'x'+pad(target.episode), hint].filter(Boolean).join(' ') : query;
+  // Only extend enabled single-request sources. No mirrors, private feeds
+  // or user credentials are added. Keep episode and year suffixes intact.
+  const extra=[];
+  function add(source, term, run) {
+    if (term.length > 110 || !checks.some(c=>c.source===source) ||
+        checks.some(c=>c.source===source && normal(c.query)===normal(term))) return;
+    extra.push({source,query:term,run:()=>run(term)});
+  }
+  add('Bitsearch API', query, q=>searchBitsearch(q,target,env));
+  add('Magnetz', alt, searchMagnetz);
+  add('BT4G RSS', query, q=>searchBT4G(q,target));
+  add('TheRarBg Search', alt, searchRarbgText);
+  add('SolidTorrents', query, searchSolidTorrents);
+  return extra;
+}
+
 /** Re-use this plan for the stream endpoint and protected diagnostics. */
 function searchPlan(target,env){
   const queries=makeQueries(target,env);
@@ -951,8 +991,15 @@ function searchPlan(target,env){
   const early=new Set(['Cauldron IT','EZTV Alternate','EZTV','YTS','YTS Official','Knaben','Torlock','TSP Multi-Indexer']);
   const generic=checks.filter(x=>!priority.includes(x))
     .sort((a,b)=>Number(early.has(b.source))-Number(early.has(a.source)));
-  // Prevent excessive upstream calls on an otherwise unbounded multi-index setup.
-  return {queries,checks:[...priority,...generic].slice(0,Math.max(12,Math.min(90,Number(env.MAX_PROVIDER_REQUESTS||44))))};
+  // Preserve all existing queries and their priority when the budget is tight.
+  const limit=Math.max(12,Math.min(90,Number(env.MAX_PROVIDER_REQUESTS||44)));
+  const scheduled=[...priority,...generic].slice(0,limit);
+  // Both multi-mirror sources open two additional connections. Leave space
+  // for metadata, details, track checks and the optional category lookup.
+  const listingCalls=scheduled.reduce((n,c)=>n+(['1337x','LimeTorrents'].includes(c.source)?3:1),0);
+  const room=Math.max(0,40-listingCalls-(tracksEnabled(env)?2:0));
+  const extra=italianLookups(target,queries,scheduled,env).slice(0,Math.min(room,limit-scheduled.length));
+  return {queries,checks:[...scheduled,...extra]};
 }
 
 /** TheTVDB aired order for Le Iene S26 (2022-23), keyed by IMDb series ID.
@@ -1037,6 +1084,7 @@ async function getTarget(type, id, env) {
     }catch{} // Optional provider; unsupported series are normal.
   }
   let italianName;
+  let italianAliases=[];
   if (env.TMDB_API_KEY) {
     try {
       const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id',language:'it-IT'});
@@ -1055,6 +1103,8 @@ async function getTarget(type, id, env) {
         const countries=['IT','US','GB','FR','ES','DE','JP','KR','IN','CN','BR'];
         const preferred=countries.flatMap(country=>titles.filter(x=>x?.iso_3166_1===country).map(x=>x.title));
         aliases.push(...unique(preferred).slice(0,12));
+        italianAliases=unique(titles.filter(t=>t?.iso_3166_1==='IT' && typeof t.title==='string')
+          .map(t=>t.title.trim())).slice(0,12);
         if(type==='series' && !airedDate){
           try { const ep=await getJSON(`https://api.themoviedb.org/3/tv/${info.id}/season/${+m[2]}/episode/${+m[3]}?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
             if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.air_date||'')) airedDate=ep.air_date;
@@ -1067,7 +1117,7 @@ async function getTarget(type, id, env) {
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
     meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
       (Number(v.season)!==Number(m[2]) || Number(v.episode)!==Number(m[3]))));
-  return {imdb,type,year,italianName,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
+  return {imdb,type,year,italianName,italianAliases,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
@@ -1565,6 +1615,7 @@ export default {
       // Do not leak old external links from a response cached before a rollout.
       const cacheKey=new URL(request.url);
       cacheKey.searchParams.set('v',manifest.version);
+      cacheKey.searchParams.set('it',env.ENABLE_ITALIAN_EXPANSION==='true'?'on':'off');
       cacheKey.searchParams.set('mode',env.OFFICIAL_IN_STREAMS==='false'?'internal':'mixed');
       cacheKey.searchParams.set('tracks',tracksEnabled(env)?'on':'off');
       const [hit,saved]=await Promise.all([cache?cache.match(cacheKey.href).catch(()=>null):null,

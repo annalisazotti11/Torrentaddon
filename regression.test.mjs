@@ -6,7 +6,7 @@ const target={imdb:'tt0887984',type:'series',aliases:['Le Iene','Le Iene Show'],
 const env={ADDON_TOKEN:'secret',ENABLE_KNABEN:'false',ENABLE_BITSEARCH:'false',ENABLE_EZTV:'false',ENABLE_YTS:'false',ENABLE_RARBG:'false',ENABLE_TORLOCK:'false',ENABLE_APIBAY:'false',ENABLE_TORRENTSCSV:'false',ENABLE_TORRENTPROJECT:'false',ENABLE_NYAA:'false',ENABLE_UINDEX:'false',ENABLE_MAGNETZ:'false',ENABLE_BT4G:'false',ENABLE_WATCHMODE:'false'};
 const orig=globalThis.fetch;
 test('v0.7.1 exact S28E10 page',()=>{
- assert.equal(manifest.version,'1.6.0');
+ assert.equal(manifest.version,'1.7.0');
  const streams=officialStreamsForTarget(target,env);
  assert.equal(streams.length,1);
  assert.equal(streams[0].externalUrl,EXACT);

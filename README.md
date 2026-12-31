@@ -10,6 +10,14 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Ricerca italiana estesa dalla versione 1.7
+
+Con `ENABLE_ITALIAN_EXPANSION = "true"`, DeepSearch affianca alle query esistenti fino a cinque ricerche mirate sugli indici già attivi. Per i film usa il titolo italiano e l’anno. Per le serie distribuisce tra gli indici le forme S02E01 e 2x01. Se il titolo localizzato coincide con quello originale cerca anche un titolo alternativo italiano restituito dai metadati. In mancanza di una variante distinta, cerca con il termine ITA. Una parola nella query non dimostra che esista una traccia audio italiana.
+
+Restano operativi i controlli su anno, episodio, lingua e duplicati. `MAX_PROVIDER_REQUESTS` limita le ricerche pianificate. Alcune ricerche possono richiedere più chiamate HTTP. Per lasciare spazio alle verifiche, il numero di query aggiuntive si riduce quando sono attivi altri servizi. I mirror di 1337x condividono tre richieste di dettaglio. Le risposte dipendono dalla disponibilità degli indici. Le fonti private richiedono un accesso autorizzato.
+
+Per disattivare le query aggiuntive, imposta `ENABLE_ITALIAN_EXPANSION = "false"` e ridistribuisci il Worker. Le due modalità usano cache distinte. I test si eseguono con `node --test` e risposte simulate.
+
 ## Sottotitoli automatici EN → IT dalla versione 1.5
 
 Con `ENABLE_AUTO_SUBS`, Workers AI e la coda dedicata `CAPTION_JOBS`, DeepSearch può aggiungere una traccia italiana in formato SRT. Se OpenSubtitles v3 offre già un risultato italiano completo, lo lascia al fornitore originale. In caso contrario confronta fino a due tracce inglesi per lo stesso titolo e lo stesso episodio. Le indicazioni di traccia forzata vengono escluse.
