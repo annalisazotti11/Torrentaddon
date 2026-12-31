@@ -3,6 +3,7 @@
  * Access only media you are entitled to download or stream.
  */
 import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams} from './runtime.mjs';
+import {episodeRuntime} from './episode-runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
 import {searchCauldronIT} from './italian.mjs';
 import {discovery} from './discovery.mjs';
@@ -10,7 +11,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.8.0',
+  id: 'org.deepsearch.personale', version: '1.8.1',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -144,6 +145,8 @@ export function verifyRelease(entry, target, requireYear=true) {
     // Distinguish remakes like Show.1995.S01E01 vs Show.2022.S01E01.
     // Ignore years in the title, suffixes after the episode and broadcast dates.
     const dated=rem.match(/^(19\d{2}|20\d{2}) (?:s\d{1,2}|\d{1,2}x|season |stagione )/);
+    const leadingYear=rem.match(/^(19\d{2}|20\d{2})\b/)?.[1];
+    if(codes.length && leadingYear && target.year && +leadingYear<target.year)return null;
     if(codes.length && dated && target.year && +dated[1]!==target.year &&
       dated[1]!==target.airedDate?.slice(0,4))return null;
     if(codes.length>1 || /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)\d{1,3}E\d/i.test(coded))return null;
@@ -211,7 +214,8 @@ async function getJSON(url, opts={}) {
   const {timeoutMs, ...fetchOptions}=opts;
   const timer=setTimeout(()=>ctrl.abort(), Math.max(1000,Math.min(11000,Number(timeoutMs||4500))));
   try {
-    const res=await providerFetch(url, {...fetchOptions, signal:ctrl.signal, headers:{'Accept':'application/json',...(fetchOptions.headers||{})}});
+    const signal=opts.signal?AbortSignal.any([ctrl.signal,opts.signal]):ctrl.signal;
+    const res=await providerFetch(url, {...fetchOptions, signal, headers:{'Accept':'application/json',...(fetchOptions.headers||{})}});
     return await res.json();
   } finally { clearTimeout(timer); }
 }
@@ -1276,11 +1280,13 @@ function audioFilename(title,summary) {
 
 export async function search(target,env={},deadline=Date.now()+6500,probe=beginInspection(env,deadline),report={}) {
   const {checks}=searchPlan(target,env);
+  const lookup=episodeRuntime(target,env,deadline,getJSON).catch(()=>undefined);
   const matches=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
   const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
   const found=aggregate(entries,target,env);
   const inspection=await probe?.finish(found,target).catch(()=>null);
-  report.reference=referenceFor(target);
+  const exact=await lookup;
+  report.reference=referenceFor(exact?{...target,runtimeMinutes:exact,runtimeAverage:false}:target);
   report.status=inspection?.status??'off';
   if(background(env))report.candidates=found.map(candidate);
   const raw = found.filter(x=>!inspection?.conflicts?.has(x.hash)).map(x=>{

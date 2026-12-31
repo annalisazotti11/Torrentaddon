@@ -100,3 +100,29 @@ test('a different explicit movie ID is rejected even when the name and year matc
   assert.equal(verifyRelease(entry,{...film,imdb:'tt2345678'}),null);
   assert.ok(verifyRelease(entry,{...film,imdb:'tt1234567'}));
 });
+
+test('first episode with only a series average allows a double premiere but rejects a much longer feature',()=>{
+  const target={...series,season:1,episode:1,runtimeMinutes:60,runtimeAverage:true};
+  const avg=referenceFor(target);
+  assert.equal(fitsRuntime(avg,152*60),false);
+  for(const minutes of [61,62,120])assert.equal(fitsRuntime(avg,minutes*60),true);
+  assert.equal(fitsRuntime(referenceFor({...target,episode:8}),152*60),true);
+  assert.equal(fitsRuntime(referenceFor({...target,season:0}),152*60),true);
+  assert.equal(fitsRuntime(referenceFor({...target,runtimeAverage:false,runtimeMinutes:152}),152*60),true);
+  assert.equal(fitsRuntime(avg,undefined),true);
+});
+
+test('older movies, incorrect episode files and ambiguous packs in the library',()=>{
+  const conflict=(names,fileIdx)=>selectionConflict({download_present:true,download_finished:true,hash,
+    files:names.map((name,id)=>({name,id}))},{hash,fileIdx},series);
+  assert.ok(conflict(['Example.and.the.Stone.(2001).mkv']));
+  assert.ok(conflict(['Example.and.the.Stone.2001/video.mkv']));
+  assert.ok(conflict(['Example.S01E01.mkv']));
+  assert.ok(conflict(['Example.S01E02.mkv','Example.2001.mkv'],1));
+  assert.equal(conflict(['Example.S01E02.mkv','Example.2001.mkv']),false);
+  assert.equal(conflict(['Example.S01E02.2001.A.Space.Odyssey.mkv']),false);
+  assert.equal(conflict(['Example.2024/1x02.mkv']),false);
+  assert.equal(conflict(['Unknown.2001.mkv']),false);
+  assert.equal(check('Example.1993.ITA.S01E02.720p',series),false);
+  assert.ok(check('Example.2022.ITA.S01E02.720p',series));
+});

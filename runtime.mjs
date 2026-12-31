@@ -33,13 +33,18 @@ export function referenceFor(target){
   const minutes=runtimeMinutes(target.runtimeMinutes);
   if(!minutes)return;
   const kind=target.type==='movie'?'movie':target.runtimeAverage?'average':'episode';
-  return {kind,minutes};
+  const pilot=kind==='average'&&target.season===1&&target.episode===1;
+  return {kind,minutes,...(pilot?{pilot:true}:{})};
 }
 export function fitsRuntime(reference,seconds,title=''){
   if(!fileSeconds(seconds)||!runtimeMinutes(reference?.minutes))return true;
   const {kind,minutes}=reference;
   const actual=seconds/60;
-  if(kind==='average')return minutes<15||actual>=Math.min(6,minutes*0.25);
+  if(kind==='average'){
+    if(minutes>=15&&actual<Math.min(6,minutes*0.25))return false;
+    // Allow double-length premieres. Never cap finales or specials by an average.
+    return !reference.pilot||minutes<20||actual<=Math.max(100,minutes*2.15);
+  }
   // Very short works and rounded catalog entries need an absolute tolerance.
   if(minutes<5)return true;
   const movie=kind==='movie';

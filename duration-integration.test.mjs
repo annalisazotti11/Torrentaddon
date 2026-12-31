@@ -19,11 +19,13 @@ function prefix(seconds) {
   ], 65536);
 }
 
-function setup(t, start, lengths, {series = false, queued = false, runtime = '100 min', titles = []} = {}) {
+function setup(t, start, lengths, {
+  series = false, episode = 2, queued = false, runtime = '100 min', titles = [], filenames = [], tvmaze = false
+} = {}) {
   const config = {
     ...Object.fromEntries(sourceCatalog().publicSources.map(x => ['ENABLE_' + x.name.toUpperCase(), 'false'])),
     ENABLE_TRACK_PROBE: 'true', TORBOX_SEARCH_API_KEY: 'test-key', DEEPSEARCH_TOKEN: 'test',
-    ENABLE_KNABEN: 'true', ENABLE_TVMAZE: 'false', OFFICIAL_IN_STREAMS: 'false',
+    ENABLE_KNABEN: 'true', ENABLE_TVMAZE: String(tvmaze), OFFICIAL_IN_STREAMS: 'false',
     MAX_QUERIES: '1', TRACK_FOREGROUND_CHECKS: queued ? '1' : '4'
   };
   const cache = new Map(), kv = new Map(), jobs = [], pending = [], reads = [];
@@ -43,23 +45,33 @@ function setup(t, start, lengths, {series = false, queued = false, runtime = '10
     };
     config.TRACK_JOBS = {async send(body) { jobs.push(JSON.parse(JSON.stringify(body))); }};
   }
-  const path = series ? 'series/tt1234567:1:2' : 'movie/tt1234567';
-  const title = 'Example.' + (series ? 'S01E02' : '2022') + '.1080p.WEB-DL';
+  const path = series ? 'series/tt1234567:1:' + episode : 'movie/tt1234567';
+  const title = 'Example.' + (series ? 'S01E' + String(episode).padStart(2, '0') : '2022') + '.1080p.WEB-DL';
+  const airdate = '2022-04-04';
+  const mazeRequests = [];
   const meta = {name: 'Example', releaseInfo: '2022', runtime};
   if (series) meta.videos = [
-    {season: 1, episode: 1, runtime: '100 min'},
+    {season: 1, episode: 1, released: airdate + 'T20:00:00Z', ...(tvmaze ? {} : {runtime: '100 min'})},
     {season: 1, episode: 2, runtime: '45 min'}
   ];
   const size = 1_500_000_000;
   const hashes = lengths.map((_, i) => (start + i).toString(16).padStart(40, '0'));
   const catalog = hashes.map((hash, id) => ({
     id, hash, download_present: true, download_finished: true,
-    files: [{id: 0, size, short_name: title + '.mkv'}]
+    files: [{id: 0, size, short_name: filenames[id] ?? title + '.mkv'}]
   })).filter(item => lengths[item.id] !== null);
   const answer = data => Response.json({success: true, data});
   t.mock.method(globalThis, 'fetch', async input => {
     const url = new URL(input);
     if (url.hostname === 'v3-cinemeta.strem.io') return Response.json({meta});
+    if (tvmaze && url.hostname === 'api.tvmaze.com') {
+      mazeRequests.push(url.pathname);
+      if (url.pathname === '/lookup/shows' && url.searchParams.get('imdb') === 'tt1234567')
+        return Response.json({id: 99991, name: 'Example', premiered: airdate, externals: {imdb: 'tt1234567'}});
+      if (url.pathname === '/shows/99991/episodebynumber' && url.searchParams.get('season') === '1' &&
+          url.searchParams.get('number') === '1')
+        return Response.json({id: 99992, season: 1, number: 1, airdate, runtime: 62});
+    }
     if (url.hostname === 'api.knaben.org')
       return Response.json({hits: hashes.map((hash, id) => ({hash, title: titles[id] ?? title, size}))});
     if (url.pathname.endsWith('/mylist')) return answer(catalog);
@@ -87,7 +99,7 @@ function setup(t, start, lengths, {series = false, queued = false, runtime = '10
       await worker.queue({messages: [{body: jobs.shift()}]}, config);
     assert.equal(jobs.length, 0, 'background processing should finish');
   }
-  return {search, drain, cache, reads};
+  return {search, drain, cache, reads, mazeRequests};
 }
 
 test('movie: remove a two-minute file, preserve a 98-minute file and availability without a probe', async t => {
@@ -151,4 +163,23 @@ test('an older release and labeled teaser are still excluded without file data',
   assert.equal(results.has(0), false);
   assert.equal(results.has(1), false);
   assert.ok(results.has(2));
+});
+
+test('TVmaze supplies episode minutes when Cinemeta already has the date but only a series average', async t => {
+  const {search, mazeRequests} = setup(t, 7000, [61, 110, 152, 2].map(minutes => minutes * 60), {
+    series: true, episode: 1, runtime: '60 min', tvmaze: true
+  });
+  const results = await search();
+  assert.ok(mazeRequests.includes('/shows/99991/episodebynumber'));
+  assert.deepEqual([...results.keys()], [0]);
+  assert.equal(results.get(0).duration, 61 * 60);
+});
+
+test('a movie in the library cannot masquerade as an episode even when neither duration can be read', async t => {
+  const {search} = setup(t, 8000, ['unavailable', 'unavailable'], {
+    series: true, episode: 1, filenames: ['Example.And.The.Stone.2001.1080p.mkv', 'Example.S01E01.1080p.mkv']
+  });
+  const results = await search();
+  assert.deepEqual([...results.keys()], [1]);
+  assert.equal(results.get(1).duration, undefined);
 });

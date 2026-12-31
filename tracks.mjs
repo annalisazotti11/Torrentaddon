@@ -157,16 +157,28 @@ export function selectionConflict(torrent,row,target){
   const videos=torrent.files.filter(f=>f&&/\.(?:mkv|mp4|webm|m4v|avi|ts|mov)$/i.test(baseName(f)));
   const selected=row.fileIdx===undefined?videos:videos.filter(f=>f.id===row.fileIdx);
   if(!selected.length)return false;
-  const conflict=f=>{
-    const name=baseName(f).replace(/[._-]+/g,' ').toLowerCase();
-    const prefix=target.aliases.map(a=>String(a).replace(/[._-]+/g,' ').toLowerCase())
-      .filter(a=>name.startsWith(a+' ')).sort((a,b)=>b.length-a.length)[0];
+  const normalize=value=>String(value).replace(/[._\s-]+/g,' ').trim().toLowerCase();
+  const aliases=target.aliases.map(normalize).filter(Boolean).sort((a,b)=>b.length-a.length);
+  const check=(part,folder=false)=>{
+    const name=normalize(part).replace(/^(?:\[[^\]]{1,60}\]\s*){1,3}/,'');
+    const prefix=aliases.find(a=>name.startsWith(a+' '));
     const suffix=prefix?name.slice(prefix.length).trim():name;
-    if(isSupplement(suffix))return true;
+    if(!folder&&isSupplement(suffix))return true;
+    if(target.type==='series'){
+      const code=suffix.match(/\b(?:s(\d{1,2}) *(?:e|ep|episode|episodio) *(\d{1,3})|(\d{1,2})x(\d{1,3}))\b/);
+      if(!folder&&code&&target.imdb!=='tt0887984'&&
+        (+(code[1]??code[3])!==target.season||+(code[2]??code[4])!==target.episode))return true;
+      // Check the release year, never a historic year in an episode title.
+      // An older film can have a longer subtitle than the catalog alias.
+      const before=code?suffix.slice(0,code.index):suffix;
+      const release=prefix&&before.match(/\b((?:19|20)\d{2})\b/)?.[1];
+      return !!(release&&target.year&&+release<target.year);
+    }
     const year=prefix&&suffix.match(/^[ (\[]*((?:19|20)\d{2})\b/)?.[1];
     return !!(year&&target.type==='movie'&&target.year&&+year!==target.year);
   };
-  return selected.every(conflict);
+  return selected.every(f=>check(baseName(f))||(target.type==='series'&&
+    String(f.name||'').split(/[\\/]/).slice(-3,-1).some(part=>check(part,true))));
 }
 
 // Only non-sensitive language codes and timing are memoized. A hash lookup is performed
