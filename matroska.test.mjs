@@ -88,3 +88,35 @@ test('Bound work on large or adversarial inputs', () => {
   assert.equal(parse(file(audio(str('536e', 'x'.repeat(1025))))), null);
   assert.equal(parse(segment(hex('ec300000'), Buffer.alloc(1024 * 1024), table)), null);
 });
+
+function duration(ticks, width=8) {
+  const data = Buffer.alloc(width);
+  if (width === 8) data.writeDoubleBE(ticks);
+  else data.writeFloatBE(ticks);
+  return el('4489', data);
+}
+
+test('Matroska and WebM expose Segment seconds with either float width and either Info order', () => {
+  const tracks = el('1654ae6b', video, audio(tag('ita')));
+  const normal = segment(el('1549a966', duration(6240500)), tracks);
+  assert.equal(parse(normal).durationSeconds, 6240.5);
+  assert.deepEqual(parse(normal), parse(segment(tracks)));
+  const info = el('1549a966', duration(45000, 4), el('2ad7b1', hex('1e8480')));
+  const webm = join(header('webm'), el('18538067', tracks, info));
+  assert.equal(parse(webm).durationSeconds, 90);
+  assert.deepEqual(parse(webm.subarray(0, -1)), parse(segment(tracks)));
+});
+
+test('Bad, missing or hidden Segment duration cannot spoil tracks or imply a short video', () => {
+  const tracks = el('1654ae6b', audio(tag('eng')));
+  const fields = [duration(0),duration(-1),duration(NaN),duration(Infinity),el('4489',hex('ff')),
+    join(duration(1), duration(2)),join(duration(1), el('2ad7b1', hex('00'))),
+    join(duration(5),el('2ad7b1',hex('01')),el('2ad7b1',hex('02'))),el('ec',duration(10))];
+  for (const field of fields) {
+    const rows = parse(segment(el('1549a966',field), tracks));
+    assert.equal(rows[0].language, 'eng');
+    assert.equal(rows.durationSeconds, undefined);
+  }
+  const fake = el('1549a966',duration(1000));
+  assert.equal(parse(segment(tracks,el('1f43b675',fake),fake)).durationSeconds,undefined);
+});

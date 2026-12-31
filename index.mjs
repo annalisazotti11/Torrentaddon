@@ -2,6 +2,7 @@
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
+import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams} from './runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
 import {searchCauldronIT} from './italian.mjs';
 import {discovery} from './discovery.mjs';
@@ -9,7 +10,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.7.0',
+  id: 'org.deepsearch.personale', version: '1.8.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -44,7 +45,7 @@ export function hashFrom(item) {
 }
 
 const markers = /^(?:19\d{2}|20\d{2}|2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|dv|dolby|bluray|blu|bdrip|brrip|remux|web|webdl|webrip|hdrip|dvdrip|hdtv|x264|x265|h264|h265|hevc|av1|proper|repack|extended|directors|unrated|internal|limited|ita|italian|eng|english|multi|dual|truehd|dts|atmos|aac|ac3|ddp|eac3|s\d{1,2}e\d{1,3}|s\d{1,2}|\d+x\d+)$/i;
-const junk = /\b(?:sample|trailer|extras?|featurettes?|behind[ ._-]?the[ ._-]?scenes|camrip|telesync|tc|ts|xbet|password)\b/i;
+const junk = /\b(?:camrip|telesync|tc|ts|xbet|password)\b/i;
 const monthNames = ['gennaio','febbraio','marzo','aprile','maggio','giugno','luglio','agosto','settembre','ottobre','novembre','dicembre'];
 const otherMonths = ['january','february','march','april','may','june','july','august','september','october','november','december'];
 
@@ -123,11 +124,12 @@ export function verifyRelease(entry, target, requireYear=true) {
   const title=String(entry.title || entry.name || entry.filename || '').trim();
   const coded=title.replace(/_/g,' ');
   if (!title || junk.test(coded) || /https?:\/\/|magnet:\?|[\r\n]/i.test(title)) return null;
+  if(target.type==='movie' && target.imdb && entry.movieId && entry.movieId!==target.imdb)return null;
   if (target.type==='movie' && /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*\d{1,3}\b/i.test(coded)) return null;
   const aliases = [...target.aliases].sort((a,b)=>normal(b).length-normal(a).length);
   let rem=null;
   for (const alias of aliases) { rem=matchPrefix(title, alias, aliases); if(rem!==null) break; }
-  if (rem===null) return null;
+  if (rem===null || previewName(title,rem)) return null;
   if (target.type==='movie') {
     const year=target.year;
     const releaseYear=(rem.match(/\b(?:19\d{2}|20\d{2})\b/) || [])[0];
@@ -139,6 +141,11 @@ export function verifyRelease(entry, target, requireYear=true) {
     const alt = [...coded.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
     const local=[...coded.matchAll(/\b(?:stagione|season)[ .-]*(\d{1,3})[ .-]*(?:puntata|episodio|episode|ep)[ .-]*(\d{1,3})\b/gi)];
     const codes=[...episodes,...alt,...local];
+    // Distinguish remakes like Show.1995.S01E01 vs Show.2022.S01E01.
+    // Ignore years in the title, suffixes after the episode and broadcast dates.
+    const dated=rem.match(/^(19\d{2}|20\d{2}) (?:s\d{1,2}|\d{1,2}x|season |stagione )/);
+    if(codes.length && dated && target.year && +dated[1]!==target.year &&
+      dated[1]!==target.airedDate?.slice(0,4))return null;
     if(codes.length>1 || /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)\d{1,3}E\d/i.test(coded))return null;
     if(codes.some(m=>/^[ .]*(?:(?:to|through|-|&|\+)[ .-]*(?:e|ep)?|ep?)[ .-]*\d{1,3}\b/i.test(coded.slice(m.index+m[0].length))))return null;
     const matches = codes.map(m => [+m[1],+m[2]]);
@@ -186,7 +193,10 @@ function fromResult(item, source) {
   const size=num(item.bytes ?? item.size_bytes ?? item.size ?? item.filesize ?? item.file_size);
   const published=item.createdAt || item.date || item.published || item.publishDate || item.timestamp || item.date_released_unix;
   const fileIdx=num(item.fileIdx ?? item.file_idx);
-  return {title, hash, seeders, size, published, fileIdx, source};
+  const movieId=String(item.imdb_id??item.imdbId??item.imdb_code??'').trim();
+  const duration=fileSeconds(item.durationSeconds)??fileSeconds(item.duration_seconds)??fileSeconds(item.behaviorHints?.duration);
+  return {title, hash, seeders, size, published, fileIdx, source,
+    ...(/^tt\d{6,12}$/.test(movieId)?{movieId}:{}),...(duration?{durationSeconds:duration}:{})};
 }
 function unpack(raw) {
   const first = raw?.hits?.hits || raw?.results || raw?.torrents || raw?.data?.results || raw?.data || raw?.hits || raw?.items || raw?.documents || raw;
@@ -618,6 +628,7 @@ export function parseTorBoxSearchJSON(payload){
     hash:x.hash||x.info_hash||x.infoHash,
     magnet:x.magnet,
     size_bytes:x.size,seeders:x.last_known_seeders??x.seeders,
+    imdb_id:x.imdb_id??x.imdbId,durationSeconds:x.duration_seconds??x.durationSeconds,
     published:x.created_at||x.added
   },'TorBox Search')).filter(Boolean);
 }
@@ -651,6 +662,7 @@ export function parseTSPJSON(payload){
     title:x.name||x.title,hash:x.infoHash||x.info_hash||x.hash,
     magnet:x.magnet||x.magnet_uri,seeders:x.seeders??x.seeds,
     size_bytes:x.size_bytes||x.sizeBytes||x.size,
+    imdb_id:x.imdb_id??x.imdbId,durationSeconds:x.duration_seconds??x.durationSeconds,
     published:x.published||x.date
   },'TSP Multi-Indexer')).filter(Boolean);
 }
@@ -1053,7 +1065,7 @@ async function getTarget(type, id, env) {
   if(!meta?.name && imdb==='tt0887984' && type==='series')
     meta={name:'Le Iene',originalName:'Le Iene',releaseInfo:'1997',videos:[]};
   if(!meta?.name) return null;
-  const year = getYear(meta.releaseInfo || meta.year || meta.released || meta.releaseDate);
+  const year = [meta.releaseInfo,meta.year,meta.released,meta.releaseDate].map(getYear).find(Boolean);
   const aliases = [meta.name,meta.originalName,meta.originalTitle];
   if(imdb==='tt0887984') aliases.push('Le Iene Show','Le Iene','LeIene');
   if(aliases.some(x=>/masterchef\s*(?:italia|italy)/i.test(normal(x))))
@@ -1066,6 +1078,8 @@ async function getTarget(type, id, env) {
   }
   const video=type==='series' && Array.isArray(meta.videos) ? meta.videos.find(v=>
     Number(v.season)===Number(m[2]) && Number(v.episode)===Number(m[3])) : null;
+  let exactMinutes=runtimeMinutes(type==='movie'?meta.runtime:video?.runtime);
+  const averageMinutes=type==='series'&&Number(m[2])>0?runtimeMinutes(meta.runtime):undefined;
   let airedDate= typeof video?.released==='string' && /^\d{4}-\d{2}-\d{2}/.test(video.released)
     ? video.released.slice(0,10) : null;
   if(!airedDate && video?.name) airedDate=releaseDates(video.name)[0]||null;
@@ -1080,6 +1094,7 @@ async function getTarget(type, id, env) {
         aliases.push(show.name);
         const ep=await getJSON(`https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${Number(m[2])}&number=${Number(m[3])}`);
         if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.airdate||'')) airedDate=ep.airdate;
+        if(+ep?.season===+m[2]&&+ep?.number===+m[3])exactMinutes??=runtimeMinutes(ep.runtime);
       }
     }catch{} // Optional provider; unsupported series are normal.
   }
@@ -1108,6 +1123,7 @@ async function getTarget(type, id, env) {
         if(type==='series' && !airedDate){
           try { const ep=await getJSON(`https://api.themoviedb.org/3/tv/${info.id}/season/${+m[2]}/episode/${+m[3]}?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
             if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.air_date||'')) airedDate=ep.air_date;
+            if(+ep?.season_number===+m[2]&&+ep?.episode_number===+m[3])exactMinutes??=runtimeMinutes(ep.runtime);
           }catch{} // Episode-date search remains optional.
         }
       }
@@ -1117,7 +1133,8 @@ async function getTarget(type, id, env) {
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
     meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
       (Number(v.season)!==Number(m[2]) || Number(v.episode)!==Number(m[3]))));
-  return {imdb,type,year,italianName,italianAliases,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
+  return {imdb,type,year,runtimeMinutes:exactMinutes??averageMinutes,runtimeAverage:!exactMinutes&&!!averageMinutes,
+    italianName,italianAliases,season:Number(m[2]||0),episode:Number(m[3]||0),aliases:unique([...usable,...usable.flatMap(x=>titleVariants(x,type,year))]),airedDate,sharedAirDate};
 }
 function makeQueries(target,env) {
   const max=Math.max(1,Math.min(10,Number(env.MAX_QUERIES||8)));
@@ -1200,6 +1217,10 @@ export function aggregate(entries,target,env={}) {
     const seeders=Math.max(prev?.seeders||0,item.seeders||0);
     const merged={...row,sources,seeders,size:row.size||prev?.size||item.size,
       fileIdx:row.fileIdx??prev?.fileIdx??item.fileIdx};
+    if(prev&&prev.fileIdx===item.fileIdx){
+      const seconds=fileSeconds(prev.durationSeconds)??fileSeconds(item.durationSeconds);
+      if(seconds)merged.durationSeconds=seconds;
+    }
     merged.score=rank(merged);
     found.set(hash,merged);
   }
@@ -1258,10 +1279,11 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
   const matches=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
   const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
   const found=aggregate(entries,target,env);
-  const inspection=await probe?.finish().catch(()=>null);
+  const inspection=await probe?.finish(found,target).catch(()=>null);
+  report.reference=referenceFor(target);
   report.status=inspection?.status??'off';
   if(background(env))report.candidates=found.map(candidate);
-  const torrentStreams = found.map(x=>{
+  const raw = found.filter(x=>!inspection?.conflicts?.has(x.hash)).map(x=>{
     const hit=inspection?.results.get(x.hash);
     const summary=hit&&(!hit.multi||x.fileIdx===undefined||x.fileIdx===hit.fileId)?hit.summary:null;
     const labels=summary?trackLabels(summary,x.source):null;
@@ -1273,10 +1295,14 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
       ...(x.fileIdx!==undefined?{fileIdx:x.fileIdx}:{}),
       behaviorHints:{filename,seeders:x.seeders,indexer:labels?.indexer??x.source,
         ...(summary?{deepSearchTracks:summary,deepSearchTrackSource:'file'}:{}),
+        ...(fileSeconds(x.durationSeconds)?{duration:x.durationSeconds}:{}),
         ...(x.size!==undefined?{folderSize:x.size}:{}),
         ...(x.published && !Number.isNaN(Date.parse(String(x.published)))?{publishDate:new Date(x.published).toISOString()}:{}),
       }};
   });
+  // With the queue enabled, apply the check after merging saved file data.
+  // Cache the raw list so an indexer's hint never masks a later measurement.
+  const torrentStreams=background(env)?raw:checkedStreams(raw,report.reference);
   if(env.OFFICIAL_IN_STREAMS==='false')return torrentStreams;
   const handVerified=officialStreamsForTarget(target,env);
   const located=env.WATCHMODE_API_KEY && env.ENABLE_WATCHMODE!=='false'
@@ -1319,7 +1345,7 @@ export async function diagnose(type, id, env={}) {
     }
   }));
   return {ok:true,metadata:{title:target.aliases[0],year:target.year??null,type,airDate:target.airedDate??null,
-     aliases:target.aliases},queries,providers:outcomes,
+     aliases:target.aliases,runtime:referenceFor(target)},queries,providers:outcomes,
      acceptedTotal:outcomes.reduce((n,x)=>n+(x.accepted||0),0),
      officialLinks:officialStreamsForTarget(target,env).map(x=>({name:x.name,externalUrl:x.externalUrl,description:x.description})),
      officialProviderCount:OFFICIAL_PROVIDERS.length,watchmodeConfigured:Boolean(env.WATCHMODE_API_KEY),
@@ -1541,9 +1567,9 @@ function officialSearchPage(query,env){
 
 // Apply new track information even when the underlying search is still cached.
 // Keep the cached response raw so stale community data can never mask a file check.
-async function withTracks(streams,saved,status,queued,env,type,id,origin) {
+async function withTracks(streams,saved,status,queued,env,type,id,origin,reference) {
   let files=0,community=0;
-  const results=streams.map(s=>{
+  const enriched=streams.map(s=>{
     const hints=s.behaviorHints;
     if(hints?.deepSearchTrackSource==='file'){files++;return s;}
     const hit=saved.hits.get(s.infoHash);
@@ -1556,6 +1582,7 @@ async function withTracks(streams,saved,status,queued,env,type,id,origin) {
     return {...s,description,behaviorHints:{...hints,filename:audioFilename(hints.filename,summary),
       indexer:labels.indexer,deepSearchTracks:summary,deepSearchTrackSource:origin}};
   });
+  const results=checkedStreams(enriched,reference);
   const captions=await attachCaptions(results,env,type,id,origin).catch(()=>'unavailable');
   return json({streams:results},200,{'X-DeepSearch-Captions':captions,'Cache-Control':results.length?'private, max-age=30':'no-store',
     'X-DeepSearch-Tracks':files?'verified-'+files:status,'X-DeepSearch-Community':String(community),
@@ -1623,7 +1650,7 @@ export default {
       if(hit){
         if(!background(env))return hit;
         const data=await hit.json();
-        return withTracks(data.streams,saved,hit.headers.get('X-DeepSearch-Tracks')||'skipped',false,env,match[1],match[2],url.origin);
+        return withTracks(data.streams,saved,hit.headers.get('X-DeepSearch-Tracks')||'skipped',false,env,match[1],match[2],url.origin,data.reference);
       }
       const probe=beginInspection(env,deadline,saved.hits),report={};
       let streams;
@@ -1631,7 +1658,7 @@ export default {
         const target=await getTarget(match[1],match[2],env);
         streams=target ? await search(target,env,deadline,probe,report) : [];
       }finally{probe?.stop();}
-      const res=json({streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store',
+      const res=json(background(env)?{streams,reference:report.reference}:{streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store',
         'X-DeepSearch-Tracks':report.status??'skipped'});
       let queued=false;
       if(background(env)){
@@ -1643,7 +1670,7 @@ export default {
       }
       if(streams.length && cache && ctx.waitUntil && saved.state!=='queue-unavailable')
         ctx.waitUntil(cache.put(cacheKey.href,background(env)?res:res.clone()).catch(()=>{}));
-      return background(env)?withTracks(streams,saved,report.status??'skipped',queued,env,match[1],match[2],url.origin):res;
+      return background(env)?withTracks(streams,saved,report.status??'skipped',queued,env,match[1],match[2],url.origin,report.reference):res;
     } catch {
       // Do not expose secrets or upstream errors to users.
       return json({streams:[]},200,{'Cache-Control':'no-store'});

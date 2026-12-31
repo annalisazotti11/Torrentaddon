@@ -1,3 +1,4 @@
+import {fileSeconds} from './runtime.mjs';
 import { Buffer } from 'node:buffer';
 import { inflateRawSync } from 'node:zlib';
 
@@ -109,7 +110,8 @@ export function decodeCommunityPack(base64) {
       // The protocol lets a pack reuse a prior file's table (never a later one).
       const tracks = count(ref) && ref < i ? files[ref].tracks : parseTracks(ref);
       if (!tracks) return null;
-      files.push({name, size:size ?? row.size ?? null, tracks});
+      files.push({name, size:size ?? row.size ?? null, tracks,
+        ...(fileSeconds(row.duration)?{durationSeconds:row.duration}:{})});
     }
     return files;
   } catch {

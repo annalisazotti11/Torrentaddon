@@ -1,7 +1,8 @@
 /**
  * Inspect a file prefix, never media payloads. null means the table is not
  * safely readable. [] means it contains no enabled audio or subtitle tracks.
- * The caller must not interpret a missing language as English.
+ * The caller must not interpret a missing language as English. If available,
+ * the array carries a non-enumerable durationSeconds for the whole Segment.
  */
 export function parseMatroskaTracks(bytes) {
   if (!(bytes instanceof Uint8Array)) return null;
@@ -93,6 +94,24 @@ export function parseMatroskaTracks(bytes) {
     return { type: type === 2 ? 'audio' : 'subtitle', language, name, codec,
       forced, default: isDefault };
   }
+  function duration(info) {
+    let scale, ticks;
+    children(info, field => {
+      if (field.id === 0x2ad7b1) { // TimestampScale in nanoseconds per tick
+        check(scale === undefined);
+        scale = integer(field);
+        check(scale > 0);
+      } else if (field.id === 0x4489) { // Duration in Segment ticks
+        const n = field.end - field.start;
+        check(ticks === undefined && (n === 4 || n === 8));
+        const view = new DataView(bytes.buffer, bytes.byteOffset + field.start, n);
+        ticks = n === 4 ? view.getFloat32(0) : view.getFloat64(0);
+      }
+    });
+    const seconds = ticks * (scale ?? 1000000) / 1e9;
+    if (Number.isFinite(seconds) && seconds > 0) return seconds;
+  }
+  let rows = null;
   try {
     const header = element(0, limit);
     check(header.id === 0x1a45dfa3);
@@ -106,10 +125,12 @@ export function parseMatroskaTracks(bytes) {
     let segment = element(header.end, limit, true);
     while (segment.id === 0xec) segment = element(segment.end, limit, true);
     check(segment.id === 0x18538067);
+    let info;
     for (let pos = segment.start; pos < segment.end;) {
       const item = element(pos, segment.end);
-      if (item.id === 0x1f43b675) return null; // Never search beyond the first Cluster.
-      if (item.id === 0x1654ae6b) {
+      if (item.id === 0x1f43b675) break; // Never search beyond the first Cluster.
+      if (item.id === 0x1549a966) info = info === undefined ? item : null;
+      if (item.id === 0x1654ae6b && !rows) {
         const tracks = [];
         let count = 0;
         children(item, child => {
@@ -118,12 +139,20 @@ export function parseMatroskaTracks(bytes) {
           const row = track(child);
           if (row) tracks.push(row);
         });
-        return count ? tracks : null;
+        if (!count) return null;
+        rows = tracks;
+      }
+      // Prefer a complete track table even when optional Info is malformed
+      // or appears later than the available prefix. Never request more data.
+      if (rows && info !== undefined) {
+        const seconds = info && duration(info);
+        if (seconds) Object.defineProperty(rows, 'durationSeconds', {value:seconds});
+        break;
       }
       pos = item.end;
     }
   } catch {
-    // Fail closed on a malformed element or a range cut in the middle of Tracks.
+    // rows is assigned only when the whole Tracks element has been validated.
   }
-  return null;
+  return rows;
 }

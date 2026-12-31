@@ -11,6 +11,14 @@ function box(type,...parts) {
 const wide = (type,size) => join(u32(1),type,u32(Math.floor(size/4294967296)),u32(size%4294967296));
 const ftyp = box('ftyp','isom',u32(0),'isom');
 const file = (...tracks) => join(ftyp,box('moov',...tracks));
+function mvhd(v,scale,ticks) {
+  const body=Buffer.alloc(v===1 ? 112 : 100);
+  body[0]=v;
+  body.writeUInt32BE(scale,v===1 ? 20 : 12);
+  if (v===1) body.writeBigUInt64BE(BigInt(ticks),24);
+  else body.writeUInt32BE(ticks,16);
+  return box('mvhd',body);
+}
 function track(handler,lang='eng',opt={}) {
   const {v=0,id=1,enabled=true,codec='mp4a',flags=0,tag='',chapters=[],name=''} = opt;
   const md = Buffer.alloc(v ? 36 : 24);
@@ -38,6 +46,40 @@ test('MP4 distinguishes audio, captions and disabled alternative tracks',()=>{
     {type:'audio',language:'eng',name:'',codec:'mp4a',forced:false,default:false},
     {type:'subtitle',language:'ita',name:'',codec:'tx3g',forced:false,default:true}
   ]);
+});
+
+test('Movie duration uses mvhd timescale and v0 or full 64-bit v1 ticks',()=>{
+  const a=track('soun','ita');
+  const normal=parseMp4Tracks(file(mvhd(0,1000,6240500),a));
+  assert.equal(normal.durationSeconds,6240.5);
+  assert.deepEqual(normal,parseMp4Tracks(file(a)));
+  assert.equal(parseMp4Tracks(file(a,mvhd(1,1000000,6240500000))).durationSeconds,6240.5);
+});
+
+test('Missing, ambiguous, fragmented or invalid mvhd leaves duration unknown with validated tracks',()=>{
+  const ok=mvhd(0,1000,30000);
+  for (const bad of [ok.subarray(0,0),box('mvhd',Buffer.alloc(10)),box('mvhd',Buffer.of(1),Buffer.alloc(29)),
+    mvhd(0,0,100),mvhd(0,1000,0),mvhd(0,1000,0xffffffff),mvhd(1,1000,0xffffffffffffffffn),
+    mvhd(2,1000,100),join(ok,ok),join(ok,box('mvex')),box('free',ok)]) {
+    const rows=parseMp4Tracks(file(bad,track('soun','ita')));
+    assert.equal(rows[0].language,'ita');
+    assert.equal(rows.durationSeconds,undefined);
+  }
+});
+
+test('Sparse mp4 reuses available mvhd data and spends no extra request on missing duration',async()=>{
+  const a=track('soun','ita'), timing=mvhd(0,1000,90000);
+  const bytes=file(a,timing);
+  let calls=0;
+  const fetchRange=async(p,n)=>{ calls++; return bytes.subarray(p,p+n); };
+  const cut=bytes.length-timing.length+8;
+  const noTime=await parseMp4Sparse(bytes.subarray(0,cut),bytes.length,fetchRange);
+  assert.equal(noTime[0].language,'ita');
+  assert.equal(noTime.durationSeconds,undefined);
+  assert.equal(calls,0);
+  const withTime=await parseMp4Sparse(bytes.subarray(0,cut+20),bytes.length,fetchRange);
+  assert.equal(withTime.durationSeconds,90);
+  assert.equal(calls,0);
 });
 
 test('MP4 extracts IETF tags, forced tracks, captions and ignores chapter text',()=>{

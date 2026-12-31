@@ -1,3 +1,4 @@
+import {fileSeconds,isSupplement} from './runtime.mjs';
 import {parseMatroskaTracks} from './matroska.mjs';
 import {locateMoov,parseMp4Tracks,parseMp4Sparse} from './mp4.mjs';
 
@@ -18,7 +19,7 @@ const langCodes={
   ces:'cs',cze:'cs',cs:'cs',hun:'hu',hu:'hu',rum:'ro',ron:'ro',ro:'ro'
 };
 const flags={it:'🇮🇹',en:'🇬🇧',de:'🇩🇪',fr:'🇫🇷',es:'🇪🇸',pt:'🇵🇹',ja:'🇯🇵',ko:'🇰🇷',zh:'🇨🇳',ru:'🇷🇺',uk:'🇺🇦',ar:'🇸🇦',hi:'🇮🇳',pl:'🇵🇱',nl:'🇳🇱',tr:'🇹🇷',sv:'🇸🇪',da:'🇩🇰',no:'🇳🇴',fi:'🇫🇮',el:'🇬🇷',cs:'🇨🇿',hu:'🇭🇺',ro:'🇷🇴'};
-export function languageSummary(tracks) {
+export function languageSummary(tracks,duration=tracks?.durationSeconds) {
   if (!Array.isArray(tracks)) return null;
   const audio=new Set(), subtitles=new Set(), forced=new Set(), commentary=new Set();
   for(const t of tracks){
@@ -31,7 +32,8 @@ export function languageSummary(tracks) {
       (t.commentary||/\b(?:commentary|commento|commentaire|kommentar)\b/i.test(t.name)?commentary:audio).add(code);
     }
   }
-  return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary]};
+  return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary],
+    ...(fileSeconds(duration)?{durationSeconds:duration}:{})};
 }
 // Do not turn a subtitle into a dub. AIOStreams' Custom parser imports flags
 // as AUDIO only. The indexer label lets the SEL filter recognise non-forced subs.
@@ -146,7 +148,28 @@ export function selectFile(torrent,entry,match) {
   return {id:torrent.id,file,multi:videos.length>1};
 }
 
-// Only non-sensitive language codes are memoized. A hash lookup is performed
+// An index may label a torrent as the full film while its only actual file
+// is a trailer or an older release. An ambiguous pack is not evidence.
+export function selectionConflict(torrent,row,target){
+  if(!target||!torrent?.download_present||!torrent.download_finished||
+    !Array.isArray(torrent.files)||torrent.files.length>2500||
+    String(torrent.hash).toLowerCase()!==row.hash.toLowerCase())return false;
+  const videos=torrent.files.filter(f=>f&&/\.(?:mkv|mp4|webm|m4v|avi|ts|mov)$/i.test(baseName(f)));
+  const selected=row.fileIdx===undefined?videos:videos.filter(f=>f.id===row.fileIdx);
+  if(!selected.length)return false;
+  const conflict=f=>{
+    const name=baseName(f).replace(/[._-]+/g,' ').toLowerCase();
+    const prefix=target.aliases.map(a=>String(a).replace(/[._-]+/g,' ').toLowerCase())
+      .filter(a=>name.startsWith(a+' ')).sort((a,b)=>b.length-a.length)[0];
+    const suffix=prefix?name.slice(prefix.length).trim():name;
+    if(isSupplement(suffix))return true;
+    const year=prefix&&suffix.match(/^[ (\[]*((?:19|20)\d{2})\b/)?.[1];
+    return !!(year&&target.type==='movie'&&target.year&&+year!==target.year);
+  };
+  return selected.every(conflict);
+}
+
+// Only non-sensitive language codes and timing are memoized. A hash lookup is performed
 // against the current account's completed files before consulting this map.
 const memo=new Map();
 function remember(id,value) {
@@ -216,7 +239,7 @@ export function beginInspection(env,deadline,saved) {
       check=match;
       for(const row of rows||[])consider(row,match);
     },
-    async finish(){
+    async finish(rows=[],target){
       let timer;
       const time=Math.max(0,deadline-Date.now());
       if(time && (pending.size||jobs.length)){
@@ -224,8 +247,10 @@ export function beginInspection(env,deadline,saved) {
         await Promise.race([complete,new Promise(resolve=>{timer=setTimeout(resolve,Math.min(time,2500));})]);
         clearTimeout(timer);
       }
+      const conflicts=new Set();
+      if(ready)for(const row of rows)if(selectionConflict(ready.get(row.hash),row,target))conflicts.add(row.hash);
       stop();
-      return {results,status:results.size?'verified-'+results.size:attempts&&state==='ready'?'timeout':state};
+      return {results,conflicts,status:results.size?'verified-'+results.size:attempts&&state==='ready'?'timeout':state};
     },stop
   };
 }

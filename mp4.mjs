@@ -43,6 +43,7 @@ function packedLang(code) {
 
 // Accept either a head range containing the entire moov, or a range starting
 // at the candidate boundary. Partial track tables must not imply a missing dub.
+// The array may carry a non-enumerable durationSeconds for the whole movie.
 export function parseMp4Tracks(bytes) {
   const hit = locateMoov(bytes);
   if (!hit) return null;
@@ -109,7 +110,8 @@ function extractTracks(v, moov, read, sparse=false) {
     if (entries.length!==v.getUint32(box.start+4)) invalid();
     return entries;
   }
-  const tracks = children(moov).filter(t=>t.type==='trak');
+  const contents = children(moov);
+  const tracks = contents.filter(t=>t.type==='trak');
   if (!tracks.length || tracks.length>256) return null;
   const chapters = new Set(), found = [];
   for (const t of tracks) {
@@ -149,7 +151,28 @@ function extractTracks(v, moov, read, sparse=false) {
       e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000));
     found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled}});
   }
-  return found.filter(x=>!chapters.has(x.id)).map(x=>x.track);
+  const rows = found.filter(x=>!chapters.has(x.id)).map(x=>x.track);
+  // A fragmented movie can have an mvhd covering only the first fragment.
+  // In sparse mode never spend a range request on optional metadata.
+  if (!contents.some(box=>box.type==='mvex')) {
+    try {
+      const seconds = movieDuration(v,one(contents,'mvhd'));
+      if (seconds) Object.defineProperty(rows,'durationSeconds',{value:seconds});
+    } catch { /* Missing window or ambiguous header: keep validated tracks. */ }
+  }
+  return rows;
+}
+
+function movieDuration(v,box) {
+  if (!box || box.end-box.start<20) return;
+  const version=v.getUint8(box.start);
+  if (version>1 || (version===1 && box.end-box.start<32)) return;
+  const p=box.start+(version===1 ? 20 : 12);
+  const scale=v.getUint32(p);
+  const ticks=version===1 ? v.getUint32(p+4)*4294967296+v.getUint32(p+8) : v.getUint32(p+4);
+  // All ones signals an unknown duration. It is also unsafe for 64-bit ticks.
+  if (!scale || !ticks || !Number.isSafeInteger(ticks) || (version===0 && ticks===0xffffffff)) return;
+  return ticks/scale;
 }
 
 // A miss restarts the bounded metadata walk with an additional window. No

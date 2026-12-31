@@ -1,3 +1,4 @@
+import {fileSeconds} from './runtime.mjs';
 import {heldKeys} from './community-filter.mjs';
 import {decodeCommunityPack} from './community-pack.mjs';
 import {languageSummary,tracksEnabled,readBytes,selectFile,libraryPage,readReady} from './tracks.mjs';
@@ -16,7 +17,8 @@ export function candidate({hash,fileIdx,sources}){
 const fields=['audio','subtitles','forced','commentary'];
 function validSummary(s) {
   return s&&fields.every(k=>Array.isArray(s[k])&&s[k].length<=128&&s[k].every(c=>/^[a-z]{2,3}$/.test(c)))&&
-    fields.some(k=>s[k].length);
+    (s.durationSeconds===undefined||!!fileSeconds(s.durationSeconds))&&
+    (fields.some(k=>s[k].length)||!!fileSeconds(s.durationSeconds));
 }
 function merge(map,items){
   for(const item of items||[]){
@@ -34,7 +36,7 @@ function record({hash,fileIdx},summary,origin){
 }
 async function storageKey(type,id){
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(type+'/'+id));
-  return 'tracks-v1-'+Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  return 'tracks-v2-'+Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
 }
 export async function loadTracks(env,type,id){
   const empty={hits:new Map(),state:'cold',recent:[]};
@@ -84,7 +86,7 @@ export async function community(rows,match,signal,filter=heldKeys){
       !/(?:^|[\W_])(?:sample|trailer|extras?|preview|bonus|featurette)(?:[\W_]|$)/i.test(f.name));
     const exact=videos.filter(f=>match(f.name.split(/[\\/]/).at(-1)));
     if(exact.length!==1)continue;
-    const summary=languageSummary(exact[0].tracks);
+    const summary=languageSummary(exact[0].tracks,exact[0].durationSeconds);
     if(!validSummary(summary))continue;
     for(const k of matches){
       if(seen.has(k)){results.delete(k);continue;}
