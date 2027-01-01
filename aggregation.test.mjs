@@ -187,3 +187,20 @@ test('the expanded search preserves more than 80 unique matches while keeping th
  assert.ok(verifyRelease({title:'Blue und Green S01E03'},t));
  assert.equal(verifyRelease({title:'Blue und Green S01E04'},t),null);
 });
+
+test('reserve real Italian audio in a full list without treating Italian subtitles as a dub',()=>{
+ const full=[row(1,'2160p REMUX ITA'),row(2,'2160p ENG'),row(3,'1080p ITA'),row(4,'720p',{fileIdx:1})];
+ const saved=new Map();
+ const add=(id,audio,fileIdx,until=Date.now()+60000)=>saved.set(row(id,'').hash,
+   {fileIdx,until,summary:{audio,subtitles:['it'],forced:[],commentary:[]}});
+ const take=()=>aggregate(full,movie,{RESULT_LIMIT:1},saved)[0].hash;
+ add(1,['en']);
+ assert.equal(take(),row(3,'').hash);
+ add(4,['it'],0);
+ assert.equal(take(),row(3,'').hash);
+ add(4,['it'],1,Date.now()-1);
+ assert.equal(take(),row(3,'').hash);
+ add(4,['it'],1);
+ assert.equal(take(),row(4,'').hash);
+ assert.deepEqual(aggregate(full,movie,{RESULT_LIMIT:4},saved).map(r=>r.hash),full.map(r=>r.hash));
+});

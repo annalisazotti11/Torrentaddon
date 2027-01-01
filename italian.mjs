@@ -4,8 +4,14 @@ const config = btoa(JSON.stringify({providers: [], preferred_languages: ['italia
   .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 const base = 'https://cauldron.forthewizards.uk/' + config + '/stream/';
 const maxBytes = 1024 * 1024;
-const italian = /^(?:ita|italian|italiano)$/;
-const subtitle = /^(?:sub.*|sottotitol.*|captions?|cc|forced|hardsubs?|softsubs?|vos?ita)$/;
+const italian = /^(?:it|ita|italian|italiano)$/;
+const english = /^(?:en|eng|english|inglese)$/;
+const language = w => italian.test(w) || english.test(w)
+  || /^(?:deu|ger|fra|fre|spa|esp|rus|por|jpn|jap|chi|zho|kor|pol|nl|fr|de|es|ja|pt)$/.test(w);
+const subtitle = /^(?:sub.*|sottotitol.*|captions?|cc|sdh|forced|forzat[ioae]|(?:hard|soft|multi)subs?\w*|vos?ita)$/;
+const commentary = /^(?:commentary|commentaries|comment[oi]|commentaires?|kommentar)$/;
+const audio = /^(?:audio|dub|dubbed|doppiat[oa]|doppiaggio)$/;
+const negative = /^(?:no|non|senza|not|esclus[oa]|without)$/;
 const pack = /(?:📦|\b(?:packs?|box[ .-]*set|complete\w*|complet[aoie]|collection|collezione|cofanetto|stagioni|seasons|saga|duolog\w*|trilog\w*|quadrilog\w*|anthology|raccolta|multi[ .-]*episode)\b)/i;
 const invalidFile = /\.(?:srt|vtt|ass|sub$|idx|nfo|txt|pdf|zip|7z|rar|r\d\d|iso|exe|bat|cmd|msi|lnk|url|js|mp3|flac|m4a|torrent)\b/i;
 const episode = /\b(?:s(\d{1,2})\s*(?:e|ep|episode|episodio)\s*(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:season|stagione)\s+(\d{1,2})\s+(?:ep|episode|episodio|puntata)\s+(\d{1,3}))\b/gi;
@@ -22,25 +28,48 @@ function mediaId(target) {
   return null;
 }
 
-// Only the release suffix counts. An Italian title, a language flag on the
-// indexer, MULTI, and "ENG SUB ITA" are not declarations of Italian audio.
-function declaresItalian(suffix) {
+// Scan only the normalised suffix returned by verifyRelease. Group adjacent
+// language codes so that "ENG SUB ITA FRA" and "ENG ITA SUBS" do not create an
+// Italian audio hint. No filename hint is treated as a measured track.
+export function langTags(suffix) {
   const words = suffix.split(' ');
-  let inSubs = false;
+  let blocked = false, explicit = false, it = false, en = false, multi = false;
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
-    if (subtitle.test(word)) inSubs = true;
-    if (/^(?:audio|dub|dubbed|doppiato)$/.test(word)) inSubs = false;
-    if (!italian.test(word) || inSubs || /^(?:no|non|senza|not|escluso)$/.test(words[i-1] || '')) continue;
-    let j = i + 1;
-    while (/^(?:ita|eng|english|italian|italiano|deu|ger|fra|spa)$/.test(words[j] || '')) j++;
-    if (!subtitle.test(words[j] || '')) return true;
+    if (subtitle.test(word) || commentary.test(word) || negative.test(word)) {
+      blocked = true;
+      explicit = false;
+    } else if (audio.test(word)) {
+      blocked = negative.test(words[i-1]) || commentary.test(words[i-1]);
+      explicit = !blocked;
+    } else if (!blocked && /^(?:multi(?:audio|\d{1,2})?|dual(?:audio)?)$/.test(word)) {
+      if (!subtitle.test(words[i+1])) multi = true;
+    } else if (!blocked && language(word)) {
+      const start = i;
+      while (language(words[i+1]) || (/^(and|e)$/.test(words[i+1]) && language(words[i+2]))) {
+        i += language(words[i+1]) ? 1 : 2;
+      }
+      const next = words[i+1];
+      if (commentary.test(next) || (audio.test(next) && commentary.test(words[i+2]))) continue;
+      // In "ITA SUB ENG" the marker introduces a separate subtitle list.
+      // In "Italian subtitles" the marker describes the preceding language.
+      if (subtitle.test(next) && !language(words[i+2]) && !/^(?:in|italiani|inglesi)$/.test(words[i+2])
+          && !(explicit && audio.test(words[start-1]) && !language(words[start-2]))
+          && !/^(?:sub(?:s|bed)?|(?:hard|soft)sub)(?:ita|eng)$/.test(next)) continue;
+      if (negative.test(next) && /^(?:disponibile|available|presente)$/.test(words[i+2])) continue;
+      // Short "it" and "en" are common words. Require an audio label or a list.
+      if (start === i && word.length === 2 && !explicit && !audio.test(next)) continue;
+      for (let n = start; n <= i; n++) {
+        it ||= italian.test(words[n]);
+        en ||= english.test(words[n]);
+      }
+    }
   }
-  return false;
+  return [it && 'ITA?', en && 'ENG?', multi && 'MULTI?'].filter(Boolean).join('+') || 'audio non verificato';
 }
 
 function matchesTarget(suffix, target) {
-  if (!suffix || !declaresItalian(suffix) || pack.test(suffix)) return false;
+  if (!suffix || !langTags(suffix).includes('ITA?') || pack.test(suffix)) return false;
   const years = suffix.match(/\b(?:19|20)\d{2}\b/g) || [];
   const codes = [...suffix.matchAll(episode)];
   if (target.type === 'movie')

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifyRelease as verify, diagnose} from './index.mjs';
+import {verifyRelease as verify, diagnose, aggregate} from './index.mjs';
 import {parseCauldronIT, searchCauldronIT} from './italian.mjs';
 
 // Offline fixtures. No global fetch or real provider request is needed.
@@ -42,6 +42,47 @@ test('rejects subtitles, missing or ambiguous languages, and language in title o
   assert.deepEqual(parse([sample('Italian.Test.2020.1080p.ENG')], {...movie, aliases:['Italian Test']}), []);
   assert.deepEqual(parse([sample('Film.Test.2020.1080p.ENG',{name:'Cauldron • ITA • P2P'})]), []);
   assert.equal(parse([sample('Film.Test.2020.1080p.ITALIAN.AC3.SUB.ENG')]).length,1);
+});
+
+test('one audio classifier for the Italian adapter and candidate ranking, including mixed lists',()=>{
+  const cases=[
+    ['ITA.ENG.SUB.ITA','ITA?+ENG?'],
+    ['ITA.ENG.Sottotitoli.italiani','ITA?+ENG?'],
+    ['Audio.Italiano.e.Inglese.Sub.ITA.ENG','ITA?+ENG?'],
+    ['Audio.IT.EN.Subtitles.English','ITA?+ENG?'],
+    ['SUB.ENG.ITA.Audio.IT','ITA?'],
+    ['Doppiaggio.italiano.Sub.in.inglese','ITA?'],
+    ['Audio.ITA.Subs','ITA?'],
+    ['ITA.SUBENG','ITA?'],
+    ['ITA.ENG.SUBS','audio non verificato'],
+    ['ENG.SUBS.FRA.ITA','ENG?'],
+    ['ENG_SUB_in_italiano','ENG?'],
+    ['English.Audio.Italian.Subtitles','ENG?'],
+    ['Sottotitoli.in.Italiano.Audio.Inglese','ENG?'],
+    ['Audio.ENG.No.ITA','ENG?'],
+    ['ENG.5.1.Commento.del.regista.ITA','ENG?'],
+    ['ENG.AAC.Italian.Audio.Commentary','ENG?'],
+    ['ITA.Commentaries','audio non verificato'],
+    ['Senza.audio.italiano','audio non verificato'],
+    ['ITA.non.disponibile','audio non verificato'],
+    ['SDH.ITA','audio non verificato'],
+    ['IT','audio non verificato']
+  ];
+  for(const [suffix,expected] of cases){
+    const title='Film.Test.2020.1080p.'+suffix;
+    const [row]=aggregate([{title,hash:infoHash}],movie);
+    assert.equal(row.tags,expected,suffix);
+    assert.equal(parse([sample(title)]).length,Number(expected.includes('ITA?')),suffix);
+  }
+});
+
+test('an explicit Italian dub keeps its reserved place ahead of an Italian subtitle list',()=>{
+  const title='Film.Test.2020.';
+  const rows=['2160p.REMUX.ENG.SUB.FRA.ITA','1080p.ITA.SUB.ENG'].map((suffix,n)=>({
+    title:title+suffix, hash:String(n+1).repeat(40)
+  }));
+  const [picked]=aggregate(rows,movie,{RESULT_LIMIT:1});
+  assert.equal(picked.title,rows[1].title);
 });
 
 test('rejects mismatched, missing and ambiguous years, and non-films', () => {

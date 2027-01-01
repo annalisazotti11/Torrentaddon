@@ -6,7 +6,7 @@ const target={type:'series',imdb:'tt0887984',aliases:['Le Iene'],airedDate:'2026
 const env={ADDON_TOKEN:'unit-secret',ENABLE_KNABEN:'false',ENABLE_EZTV:'false',ENABLE_YTS:'false',ENABLE_RARBG:'false',ENABLE_TORLOCK:'false',ENABLE_BITSEARCH:'false',ENABLE_APIBAY:'false',ENABLE_TORRENTSCSV:'false',ENABLE_TORRENTPROJECT:'false',ENABLE_NYAA:'false',ENABLE_UINDEX:'false',ENABLE_MAGNETZ:'false',ENABLE_BT4G:'false'};
 
 test('worker keeps the same addon ID and stream protocol',()=>{
-  assert.equal(manifest.id,'org.deepsearch.personale');assert.equal(manifest.version,'1.8.1');
+  assert.equal(manifest.id,'org.deepsearch.personale');assert.equal(manifest.version,'1.9.0');
   assert.deepEqual(manifest.resources,['stream','subtitles']);
 });
 test('16 searchable official services and channels, including free Italian networks',()=>{

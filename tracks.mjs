@@ -11,7 +11,8 @@ const video=/\.(?:mkv|webm|mp4|m4v)$/i;
 const baseName=f=>String(f?.short_name||f?.name||'').split(/[\\/]/).at(-1);
 const videoFile=f=>video.test(baseName(f)) && !/(?:^|[\W_])(?:sample|trailer|extras?|preview|bonus|featurette)(?:[\W_]|$)/i.test(f.name||baseName(f));
 const langCodes={
-  it:'it',ita:'it',en:'en',eng:'en',ger:'de',deu:'de',de:'de',fra:'fr',fre:'fr',fr:'fr',
+  it:'it',ita:'it',italian:'it',italiano:'it',en:'en',eng:'en',english:'en',inglese:'en',
+  ger:'de',deu:'de',de:'de',fra:'fr',fre:'fr',fr:'fr',
   spa:'es',es:'es',por:'pt',pt:'pt',jpn:'ja',ja:'ja',kor:'ko',ko:'ko',zho:'zh',chi:'zh',
   zh:'zh',rus:'ru',ru:'ru',ukr:'uk',uk:'uk',ara:'ar',ar:'ar',hin:'hi',hi:'hi',pol:'pl',
   pl:'pl',dut:'nl',nld:'nl',nl:'nl',tur:'tr',tr:'tr',swe:'sv',sv:'sv',
@@ -19,17 +20,24 @@ const langCodes={
   ces:'cs',cze:'cs',cs:'cs',hun:'hu',hu:'hu',rum:'ro',ron:'ro',ro:'ro'
 };
 const flags={it:'🇮🇹',en:'🇬🇧',de:'🇩🇪',fr:'🇫🇷',es:'🇪🇸',pt:'🇵🇹',ja:'🇯🇵',ko:'🇰🇷',zh:'🇨🇳',ru:'🇷🇺',uk:'🇺🇦',ar:'🇸🇦',hi:'🇮🇳',pl:'🇵🇱',nl:'🇳🇱',tr:'🇹🇷',sv:'🇸🇪',da:'🇩🇰',no:'🇳🇴',fi:'🇫🇮',el:'🇬🇷',cs:'🇨🇿',hu:'🇭🇺',ro:'🇷🇴'};
+const commentaryTitle=/\b(?:commentary|commentaries|comment[oi]|commentaire[s]?|kommentar)\b/i;
+const partialTitle=/\b(?:forced|forzat[ioae]|signs?\s*(?:&|and|\+|\/)\s*songs?|(?:signs?|songs?|cartelli) only|solo (?:cartelli|scritte|canzoni)|(?:cartelli|scritte) (?:e|&) canzoni)\b/i;
 export function languageSummary(tracks,duration=tracks?.durationSeconds) {
   if (!Array.isArray(tracks)) return null;
   const audio=new Set(), subtitles=new Set(), forced=new Set(), commentary=new Set();
   for(const t of tracks){
-    const raw=String(t.language||'und').toLowerCase().split('-')[0];
+    if(!t||t.disabled||t.enabled===false||t.external||t.is_external||t.isExternal)continue;
+    // A name can qualify a track (commentary, signs only), never supply its language.
+    const raw=String(t.language||'und').trim().toLowerCase().split(/[-_]/)[0];
     const code=Object.hasOwn(langCodes,raw)?langCodes[raw]:/^[a-z]{2,3}$/.test(raw)?raw:'und';
+    const name=String(t.name||'').replace(/[._\s-]+/g,' ');
+    const isCommentary=t.commentary||commentaryTitle.test(name);
     if(t.type==='subtitle'){
-      const partial=t.forced||/\b(?:forced|forzat[ioe]|signs?\s*(?:&|and|\+)\s*songs?|signs? only|songs? only|solo cartelli)\b/i.test(t.name);
+      if(isCommentary)continue;
+      const partial=t.forced||partialTitle.test(name.replace(/\b(?:non|not) (?:forced|forzat[ioae])\b/gi,''));
       (partial?forced:subtitles).add(code);
     }else if(t.type==='audio'){
-      (t.commentary||/\b(?:commentary|commento|commentaire|kommentar)\b/i.test(t.name)?commentary:audio).add(code);
+      (isCommentary?commentary:audio).add(code);
     }
   }
   return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary],

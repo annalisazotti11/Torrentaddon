@@ -10,6 +10,12 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Lingue e tempi di ricerca dalla 1.9
+
+Il classificatore comune legge i tag dopo il titolo. «ENG SUB ITA» indica audio inglese, mentre «ITA ENG SUB ITA» indica due possibili lingue audio. Commenti, sottotitoli forzati e cartelli restano separati. Le lingue dedotte dal nome sono indizi. Nei risultati molto numerosi la selezione riserva posti alle tracce italiane e inglesi già note, a parità di identificativo e file, entro la scadenza dei dati. Conserva anche le edizioni italiane più leggere. L’ordine finale per profilo resta in AIOStreams.
+
+Nel percorso di riproduzione il catalogo principale deve identificare il titolo corretto. Dopo il riscontro, la ricerca dei titoli tradotti e quella delle date di trasmissione possono procedere in parallelo. Le chiamate facoltative durante questa fase condividono al massimo 1,5 secondi, ridotti se il catalogo ha già usato parte dei 6,5 secondi complessivi. Se mancano le alternative si continua con il titolo italiano già risolto. La verifica della durata dell’episodio durante la ricerca resta indipendente. Nessun nuovo fornitore o abbonamento richiesto.
+
 ## Durata del file e controllo delle versioni dalla 1.8
 
 DeepSearch confronta i minuti del film o del singolo episodio con la durata disponibile per il file. Ricava il riferimento dal catalogo Cinemeta e, quando già richiesti e coerenti con stagione ed episodio, dai metadati di TVmaze o TMDB. Per le copie già pronte in libreria usa le stesse letture parziali delle tracce MKV, WebM, MP4 e M4V. Utilizza anche la durata del file corrispondente nei dati AIOStreams Community e i campi esplicitamente in secondi degli indici compatibili. La durata del catalogo non viene mai presentata come durata del file.

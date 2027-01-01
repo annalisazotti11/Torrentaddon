@@ -69,6 +69,36 @@ test('forced subtitles, commentary and unknown language are never inferred as a 
   assert.doesNotMatch(trackLabels(info,'Test').text,/🇮🇹|Sub IT/);
   assert.match(trackLabels(languageSummary([{type:'audio',language:'it-IT'}]),'Test').text,/🇮🇹/);
 });
+test('track tags stay separate from commentary, forced signs, disabled and external tracks',()=>{
+  const summary=languageSummary([
+    {type:'audio',language:' en_GB '},
+    {type:'audio',language:'ITA',name:'Italiano_Commenti_audio'},
+    {type:'subtitle',language:'it_IT',name:'Italiano_Solo_Scritte'},
+    {type:'subtitle',language:'it',name:'ITA.Signs/Songs'},
+    {type:'subtitle',language:'ita',name:'ITA.Cartelli.e.canzoni'},
+    {type:'subtitle',language:'ita',name:'Director’s commentary'},
+    {type:'subtitle',language:'ita',commentary:true},
+    {type:'audio',language:'it',enabled:false},
+    {type:'subtitle',language:'it',isExternal:true},
+    {type:'subtitle',language:'eng',name:'English.Non-Forced.SDH'}
+  ]);
+  assert.deepEqual(summary,{audio:['en'],subtitles:['en'],forced:['it'],commentary:['it']});
+  const labels=trackLabels(summary,'Test');
+  assert.doesNotMatch(labels.text,/🇮🇹|Sub IT/);
+  assert.equal(labels.indexer,'Test · Sub EN');
+});
+test('recover explicit language names and regional tags, never infer from a name alone',()=>{
+  const summary=languageSummary([
+    {type:'audio',language:'Italiano'},
+    {type:'audio',language:'Italian'},
+    {type:'audio',language:'IT_it'},
+    {type:'audio',language:'English'},
+    {type:'audio',name:'Italiano'},
+    {type:'subtitle',language:'it-IT',name:'Italiano_non_forzati'},
+    {type:'subtitle',language:'en',name:'Full SDH'}
+  ]);
+  assert.deepEqual(summary,{audio:['it','en','und'],subtitles:['it','en'],forced:[],commentary:[]});
+});
 test('file selection rejects ambiguous packs, samples, unfinished files and other episodes',()=>{
   const sibling={...file,id:1,short_name:'Test.Show.S01E02.mkv'};
   const sample={...file,id:2,short_name:'Test.Show.S01E01.sample.mkv'};

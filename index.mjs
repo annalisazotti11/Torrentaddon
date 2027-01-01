@@ -5,13 +5,13 @@
 import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams} from './runtime.mjs';
 import {episodeRuntime} from './episode-runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
-import {searchCauldronIT} from './italian.mjs';
+import {searchCauldronIT,langTags} from './italian.mjs';
 import {discovery} from './discovery.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.8.1',
+  id: 'org.deepsearch.personale', version: '1.9.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -167,19 +167,6 @@ export function verifyRelease(entry, target, requireYear=true) {
 }
 
 const quality = title => /(?:2160p|4k|uhd)/i.test(title) ? '2160p' : /1080p/i.test(title) ? '1080p' : /720p/i.test(title) ? '720p' : 'unknown';
-function langTags(remainder) {
-  // The title itself can include a language. Read only the release metadata.
-  // Remove subtitle prefixes first so "ENG SUB ITA" keeps ENG, never ITA.
-  const words=remainder
-    .replace(/\b(?:sub|subs|subtitles?|sottotitoli?) (?:ita|italian[oa]?|eng|english)\b/g,' ')
-    .replace(/\b(?:ita|italian[oa]?|eng|english) (?:sub|subs|subtitles?|sottotitoli?)\b/g,' ')
-    .split(' ');
-  const tags=[];
-  if(words.some(w=>['ita','italian','italiano'].includes(w))) tags.push('ITA?');
-  if(words.some(w=>['eng','english'].includes(w))) tags.push('ENG?');
-  if(words.some(w=>/^(?:multi(?:audio|\d{1,2})?|dual(?:audio)?)$/.test(w))) tags.push('MULTI?');
-  return tags.length ? tags.join('+') : 'audio non verificato';
-}
 function rank(item) {
   const t=item.title; let score = /remux/i.test(t)?65:/bluray|blu-ray/i.test(t)?45:/web.?dl/i.test(t)?30:0;
   score+=quality(t)==='2160p'?30:quality(t)==='1080p'?19:quality(t)==='720p'?8:0;
@@ -1053,22 +1040,40 @@ function getBroadcastOverride(imdb,season,episode,env){
   return custom || known;
 }
 
-async function getTarget(type, id, env) {
+// A provider can stall during either fetch() or response.json(). The race
+// also protects the search when the underlying client ignores cancellation.
+async function targetJSON(url,until) {
+  if(!Number.isFinite(until))return getJSON(url);
+  const ms=Math.min(4500,Math.floor(until-Date.now()));
+  if(ms<80)return null;
+  const controller=new AbortController();
+  let timer;
+  try {
+    const stop=new Promise(resolve=>{
+      timer=setTimeout(()=>{resolve(null);controller.abort();},ms);
+    });
+    return await Promise.race([getJSON(url,{signal:controller.signal,timeoutMs:ms}),stop]);
+  }finally{clearTimeout(timer);}
+}
+
+async function getTarget(type, id, env, deadline) {
   const m=id.match(/^(tt\d{6,12})(?::(\d+):(\d+))?$/);
   if(!m || (type==='series' && (!m[2] || !m[3])) || (type==='movie' && m[2])) return null;
   const imdb=m[1];
+  const timed=Number.isFinite(deadline);
   // Cinemeta is an external dependency; never lose a verified official TV
   // episode link solely because metadata temporarily fails.
   let meta;
   try {
-    const metaJson=await getJSON(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`);
+    const metaJson=await targetJSON(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`,timed?deadline-2000:Infinity);
     meta=metaJson?.meta;
+    if((meta?.id&&meta.id!==imdb)||(meta?.imdb_id&&meta.imdb_id!==imdb)||(meta?.type&&meta.type!==type))meta=null;
   } catch (error) {
     if(imdb!=='tt0887984' || type!=='series')throw error;
   }
   if(!meta?.name && imdb==='tt0887984' && type==='series')
     meta={name:'Le Iene',originalName:'Le Iene',releaseInfo:'1997',videos:[]};
-  if(!meta?.name) return null;
+  if(typeof meta?.name!=='string'||!meta.name.trim()) return null;
   const year = [meta.releaseInfo,meta.year,meta.released,meta.releaseDate].map(getYear).find(Boolean);
   const aliases = [meta.name,meta.originalName,meta.originalTitle];
   if(imdb==='tt0887984') aliases.push('Le Iene Show','Le Iene','LeIene');
@@ -1089,49 +1094,59 @@ async function getTarget(type, id, env) {
   if(!airedDate && video?.name) airedDate=releaseDates(video.name)[0]||null;
   // Aired-order override wins over conflicting metadata providers for this episode.
   airedDate=getBroadcastOverride(imdb,Number(m[2]||0),Number(m[3]||0),env)||airedDate;
-  // Free, documented TVmaze lookup by exact IMDb ID (only when Cinemeta lacks the date).
-  // No scraping challenges or background browser needed.
-  if(type==='series' && !airedDate && env.ENABLE_TVMAZE!=='false'){
-    try {
-      const show=await getJSON(`https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdb)}`);
-      if(show?.id && (!show.externals?.imdb || show.externals.imdb===imdb)){
-        aliases.push(show.name);
-        const ep=await getJSON(`https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${Number(m[2])}&number=${Number(m[3])}`);
-        if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.airdate||'')) airedDate=ep.airdate;
-        if(+ep?.season===+m[2]&&+ep?.number===+m[3])exactMinutes??=runtimeMinutes(ep.runtime);
-      }
-    }catch{} // Optional provider; unsupported series are normal.
+  // Only after the catalog confirms the target, run the two independent
+  // enrichments concurrently. All optional calls share one time budget.
+  const until=timed?Math.min(Date.now()+1500,deadline-3000):Infinity;
+  const optional=url=>targetJSON(url,until).catch(()=>null);
+  const validId=value=>Number.isSafeInteger(value)&&value>0;
+  async function mazeEpisode(){
+    if(type!=='series'||airedDate||env.ENABLE_TVMAZE==='false')return;
+    const show=await optional(`https://api.tvmaze.com/lookup/shows?imdb=${imdb}`);
+    if(!validId(show?.id)||show.externals?.imdb!==imdb)return;
+    const ep=await optional(`https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${+m[2]}&number=${+m[3]}`);
+    return {name:show.name,ep};
+  }
+  async function translations(){
+    if(!env.TMDB_API_KEY)return;
+    const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id',language:'it-IT'});
+    const resolved=await optional(`https://api.themoviedb.org/3/find/${imdb}?${params}`);
+    const info=(type==='movie'?resolved?.movie_results:resolved?.tv_results)?.[0];
+    if(!validId(info?.id)||(info.imdb_id&&info.imdb_id!==imdb))return;
+    const base=type==='movie'?'movie':'tv';
+    const alt=await optional(`https://api.themoviedb.org/3/${base}/${info.id}/alternative_titles?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
+    return {info,alt};
+  }
+  // Merge in fixed priority order regardless of which response arrived first.
+  const [maze,translated]=await Promise.all([mazeEpisode(),translations()]);
+  if(maze){
+    aliases.push(maze.name);
+    const {ep}=maze;
+    if(ep?.season===+m[2]&&ep.number===+m[3]){
+      if(/^\d{4}-\d{2}-\d{2}$/.test(ep.airdate||'')) airedDate=ep.airdate;
+      exactMinutes??=runtimeMinutes(ep.runtime);
+    }
   }
   let italianName;
   let italianAliases=[];
-  if (env.TMDB_API_KEY) {
-    try {
-      const params=new URLSearchParams({api_key:env.TMDB_API_KEY,external_source:'imdb_id',language:'it-IT'});
-      const resolved=await getJSON(`https://api.themoviedb.org/3/find/${imdb}?${params}`);
-      const info=(type==='movie'?resolved.movie_results:resolved.tv_results)?.[0];
-      if(info) {
-        const base=type==='movie'?'movie':'tv';
-        // Keep the main Cinemeta title first and put the localized title
-        // before generic spelling variants and less relevant countries.
-        italianName=String(info.title||info.name||'').trim();
-        aliases.splice(1,0,italianName);
-        aliases.push(info.original_title,info.original_name);
-        const alt=await getJSON(`https://api.themoviedb.org/3/${base}/${info.id}/alternative_titles?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
-        const titles=alt.titles || alt.results || [];
-        // Prefer IT/EN aliases, but retain other language titles when requested by provider.
-        const countries=['IT','US','GB','FR','ES','DE','JP','KR','IN','CN','BR'];
-        const preferred=countries.flatMap(country=>titles.filter(x=>x?.iso_3166_1===country).map(x=>x.title));
-        aliases.push(...unique(preferred).slice(0,12));
-        italianAliases=unique(titles.filter(t=>t?.iso_3166_1==='IT' && typeof t.title==='string')
-          .map(t=>t.title.trim())).slice(0,12);
-        if(type==='series' && !airedDate){
-          try { const ep=await getJSON(`https://api.themoviedb.org/3/tv/${info.id}/season/${+m[2]}/episode/${+m[3]}?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
-            if(/^\d{4}-\d{2}-\d{2}$/.test(ep?.air_date||'')) airedDate=ep.air_date;
-            if(+ep?.season_number===+m[2]&&+ep?.episode_number===+m[3])exactMinutes??=runtimeMinutes(ep.runtime);
-          }catch{} // Episode-date search remains optional.
-        }
+  if(translated){
+    const {info,alt}=translated;
+    italianName=String(info.title||info.name||'').trim();
+    aliases.splice(1,0,italianName);
+    aliases.push(info.original_title,info.original_name);
+    const rows=alt?.titles||alt?.results;
+    const titles=Array.isArray(rows)&&(!alt.id||alt.id===info.id)?rows.filter(t=>typeof t?.title==='string'):[];
+    const countries=['IT','US','GB','FR','ES','DE','JP','KR','IN','CN','BR'];
+    const preferred=countries.flatMap(country=>titles.filter(x=>x.iso_3166_1===country).map(x=>x.title));
+    aliases.push(...unique(preferred).slice(0,12));
+    italianAliases=unique(titles.filter(t=>t.iso_3166_1==='IT').map(t=>t.title.trim())).slice(0,12);
+    // As before, only look up the TMDB episode if the TVmaze date is missing.
+    if(type==='series'&&!airedDate&&alt){
+      const ep=await optional(`https://api.themoviedb.org/3/tv/${info.id}/season/${+m[2]}/episode/${+m[3]}?api_key=${encodeURIComponent(env.TMDB_API_KEY)}`);
+      if(ep?.season_number===+m[2]&&ep.episode_number===+m[3]){
+        if(/^\d{4}-\d{2}-\d{2}$/.test(ep.air_date||'')) airedDate=ep.air_date;
+        exactMinutes??=runtimeMinutes(ep.runtime);
       }
-    } catch { /* Metadata lookup remains optional */ }
+    }
   }
   const usable=unique(aliases.map(x=>String(x||'').trim()).filter(x=>normal(x).length>=2));
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
@@ -1201,7 +1216,7 @@ export function titleVariants(name,type,year) {
 
 // The same release may come from several indexes. Keep the highest ranked
 // filename, a known file selection and the maximum (not sum) of reported seeds.
-export function aggregate(entries,target,env={}) {
+export function aggregate(entries,target,env={},knownTracks) {
   const found=new Map();
   const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
   for(const item of entries){
@@ -1233,17 +1248,34 @@ export function aggregate(entries,target,env={}) {
   if(all.length<=cap)return all;
   // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
   const selected=new Set();
-  const reserve=(matches,n)=>{
-    for(const row of all){
+  const reserve=(matches,n,rows=all)=>{
+    for(const row of rows){
       if(n<=0||selected.size>=cap)break;
       if(matches(row)){selected.add(row);n--;}
     }
   };
-  const ita=row=>row.tags.includes('ITA?');
+  // A file with known Italian audio should not be lost before enrichment
+  // just because its name is unlabelled or an index incorrectly says ENG.
+  const measured=new Map(),now=Date.now();
+  for(const row of all){
+    const hit=knownTracks?.get(row.hash);
+    if(hit?.fileIdx!==row.fileIdx||!(hit?.until>now))continue;
+    const audio=hit.summary?.audio;
+    if(audio?.length)measured.set(row,audio);
+  }
+  const speaks=(row,code,hint)=>{
+    const audio=measured.get(row);
+    if(audio?.includes(code))return true;
+    return (!audio||audio.includes('und'))&&row.tags.includes(hint);
+  };
+  const ita=row=>speaks(row,'it','ITA?');
   const bytes=target.type==='movie'?5e9:2.2e9;
-  reserve(ita,Math.ceil(cap/4));
-  reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5));
-  reserve(row=>row.tags.includes('ENG?'),Math.ceil(cap/4));
+  const prefer=code=>measured.size?all.filter(row=>measured.get(row)?.includes(code))
+    .concat(all.filter(row=>!measured.get(row)?.includes(code))):all;
+  const preferred=prefer('it');
+  reserve(ita,Math.ceil(cap/4),preferred);
+  reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5),preferred);
+  reserve(row=>speaks(row,'en','ENG?'),Math.ceil(cap/4),prefer('en'));
   // Keep distinct multilingual releases as a fallback without marking them ITA.
   reserve(row=>row.tags==='MULTI?',Math.floor(cap/10));
   reserve(()=>true,cap);
@@ -1270,20 +1302,20 @@ async function collectEntries(checks,deadline,onBatch) {
 // AIO Custom combines language flags with the parsed filename. Strip conflicting
 // language hints only in the release suffix, never in the title or actual file.
 function audioFilename(title,summary) {
-  const start=title.search(/\b(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}|(?:19|20)\d{2}|(?:2160|1080|720|480)p)\b/i);
+  const start=title.replace(/_/g,' ').search(/\b(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}|(?:19|20)\d{2}|(?:2160|1080|720|480)p)\b/i);
   if(start<0||!summary.audio.length||summary.audio.includes('und'))return title;
   const suffix=title.slice(start)
-    .replace(/(?<![a-z0-9])(?:ita(?:lian[oa]?)?|eng(?:lish)?|multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'')
+    .replace(/(?<![a-z0-9])(?:ita(?:lian[oai]?)?|eng(?:lish)?|inglese|multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'')
     .replace(/([_ .])[_ .]+/g,'$1').replace(/[ ._-]+$/,'');
   return title.slice(0,start)+suffix;
 }
 
-export async function search(target,env={},deadline=Date.now()+6500,probe=beginInspection(env,deadline),report={}) {
+export async function search(target,env={},deadline=Date.now()+6500,probe=beginInspection(env,deadline),report={},knownTracks) {
   const {checks}=searchPlan(target,env);
   const lookup=episodeRuntime(target,env,deadline,getJSON).catch(()=>undefined);
   const matches=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
   const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
-  const found=aggregate(entries,target,env);
+  const found=aggregate(entries,target,env,knownTracks);
   const inspection=await probe?.finish(found,target).catch(()=>null);
   const exact=await lookup;
   report.reference=referenceFor(exact?{...target,runtimeMinutes:exact,runtimeAverage:false}:target);
@@ -1661,8 +1693,8 @@ export default {
       const probe=beginInspection(env,deadline,saved.hits),report={};
       let streams;
       try{
-        const target=await getTarget(match[1],match[2],env);
-        streams=target ? await search(target,env,deadline,probe,report) : [];
+        const target=await getTarget(match[1],match[2],env,deadline);
+        streams=target ? await search(target,env,deadline,probe,report,saved.hits) : [];
       }finally{probe?.stop();}
       const res=json(background(env)?{streams,reference:report.reference}:{streams},200,{'Cache-Control':streams.length?'public, max-age=300':'no-store',
         'X-DeepSearch-Tracks':report.status??'skipped'});
