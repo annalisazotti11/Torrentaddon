@@ -204,3 +204,82 @@ test('reserve real Italian audio in a full list without treating Italian subtitl
  assert.equal(take(),row(4,'').hash);
  assert.deepEqual(aggregate(full,movie,{RESULT_LIMIT:4},saved).map(r=>r.hash),full.map(r=>r.hash));
 });
+
+// Model one batch of public metadata and the bounded probe running alongside it.
+function foreground(t,hits,results,conflicts=new Set()){
+ const calls=[];
+ t.mock.method(globalThis,'fetch',async input=>{
+   calls.push(new URL(input).hostname);
+   return Response.json({hits});
+ });
+ const batches=[],finished=[];
+ const probe={
+   add(rows){batches.push(rows.length);},
+   async finish(rows,target){
+     finished.push([rows.length,target.year]);
+     return {results,conflicts,status:'ready'};
+   }
+ };
+ const report={};
+ const run=(limit,saved,overrides={})=>search({...movie,runtimeMinutes:100},
+   {...isolated,MAX_QUERIES:'1',ENABLE_KNABEN:'true',RESULT_LIMIT:limit,...overrides},
+   Date.now()+3000,probe,report,saved);
+ return {run,calls,batches,finished,report};
+}
+const inspected=(audio,seconds,extra={})=>({fileId:0,multi:false,...extra,
+ summary:{audio,subtitles:['it'],forced:[],commentary:[],durationSeconds:seconds}});
+
+test('a newly inspected Italian dub survives 160 higher-ranked matches without extra lookups or queue fields',async t=>{
+ const others=Array.from({length:160},(_,i)=>row(2000+i,'2160p REMUX ENG'));
+ const dubbed=row(2500,'720p');
+ const results=new Map([[dubbed.hash,inspected(['it'],6000)]]);
+ const {run,calls,batches,finished,report}=foreground(t,[...others,dubbed],results);
+ const saved=new Map([[dubbed.hash,{until:Date.now()+60000,summary:{audio:['en'],durationSeconds:90}}]]);
+ const streams=await run(160,saved,{ENABLE_TRACK_PROBE:'true',TORBOX_TRACKS_API_KEY:'test',
+   TRACK_CACHE:{},TRACK_JOBS:{}});
+ assert.deepEqual(calls,['api.knaben.org']);
+ assert.deepEqual(batches,[161]);
+ assert.deepEqual(finished,[[161,2021]]);
+ assert.equal(streams.length,160);
+ assert.equal(streams.at(-1).infoHash,dubbed.hash);
+ assert.deepEqual(streams.at(-1).behaviorHints.deepSearchTracks.audio,['it']);
+ assert.equal(report.candidates.length,160);
+ assert.deepEqual(report.candidates,streams.map(s=>({hash:s.infoHash,public:true})));
+});
+
+test('neither an Italian subtitle nor a sibling file wins an audio slot',async t=>{
+ const subtitled=row(2501,'2160p ITA'),sibling=row(2502,'1080p ENG',{fileIdx:1}),hint=row(2503,'720p ITA');
+ const results=new Map([[subtitled.hash,inspected(['en'],6000)],
+   [sibling.hash,inspected(['it'],6000,{multi:true,fileId:0})]]);
+ const {run}=foreground(t,[subtitled,sibling,hint],results);
+ assert.deepEqual((await run(1)).map(x=>x.infoHash),[hint.hash]);
+});
+
+test('a library conflict frees its slot for a valid result and stays out of the queue',async t=>{
+ const wrong=row(2504,'2160p REMUX ITA'),good=row(2511,'1080p ITA');
+ const {run,report}=foreground(t,[wrong,good],new Map(),new Set([wrong.hash]));
+ const streams=await run(1,undefined,{ENABLE_TRACK_PROBE:'true',TORBOX_TRACKS_API_KEY:'test',
+   TRACK_CACHE:{},TRACK_JOBS:{}});
+ assert.deepEqual(streams.map(s=>s.infoHash),[good.hash]);
+ assert.deepEqual(report.candidates,[{hash:good.hash,public:true}]);
+});
+
+test('replace wrong durations before limiting results, preferring actual file timing',async t=>{
+ const clip=row(2505,'2160p ITA',{durationSeconds:6000});
+ const good=row(2506,'720p ITA',{durationSeconds:90}),cachedClip=row(2507,'1080p ITA');
+ const results=new Map([[clip.hash,inspected(['it'],90)],[good.hash,inspected(['it'],6000)]]);
+ const {run}=foreground(t,[clip,good,cachedClip],results);
+ const saved=new Map([[cachedClip.hash,{until:Date.now()+60000,summary:{audio:['it'],durationSeconds:90}}]]);
+ const streams=await run(1,saved);
+ assert.deepEqual(streams.map(x=>[x.infoHash,x.behaviorHints.duration]),[[good.hash,6000]]);
+});
+
+test('a provider time can still be corrected in the queue when spare slots remain',async t=>{
+ const uncertain=row(2508,'2160p ITA',{durationSeconds:90}),good=row(2509,'1080p ITA');
+ const other=row(2510,'720p ENG',{durationSeconds:120});
+ const {run,report}=foreground(t,[uncertain,good,other],new Map());
+ const streams=await run(2,undefined,{ENABLE_TRACK_PROBE:'true',TORBOX_TRACKS_API_KEY:'test',
+   TRACK_CACHE:{},TRACK_JOBS:{}});
+ assert.deepEqual(streams.map(s=>s.infoHash),[uncertain.hash,good.hash]);
+ assert.deepEqual(report.candidates.map(c=>c.hash),[uncertain.hash,good.hash]);
+});

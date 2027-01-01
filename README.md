@@ -10,6 +10,14 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Audio verificato e file corretti dalla 1.9.1
+
+Prima di limitare il numero di candidati, DeepSearch considera anche le tracce appena lette nella libreria. Così un file con audio italiano disponibile, ma privo di etichette nel nome, può rientrare tra le proposte anche dopo 160 risultati di qualità superiore in un'altra lingua. I soli sottotitoli italiani non valgono come doppiaggio. Il controllo riutilizza le verifiche avviate durante la ricerca e mantiene sia il limite delle letture dirette sia quello dei risultati in coda.
+
+Un conflitto accertato nel file selezionato libera spazio per una proposta alternativa. In presenza di alternative si dà precedenza ai file con minutaggio compatibile o ancora sconosciuto. La durata dichiarata da un indice può essere corretta in seguito con quella misurata sul file. Il controllo finale continua a usare le soglie descritte sotto.
+
+La verifica riconosce le indicazioni di stagione e puntata anche in italiano, per esempio «Stagione 1 Episodio 3». Controlla se il nome effettivo di un film in libreria inizia con un anno diverso tra parentesi. Evita di basarsi solo su questo dato per i restauri, le date multiple, i titoli numerici e i pacchetti ambigui. Le decisioni riguardano le fonti che passano da DeepSearch.
+
 ## Lingue e tempi di ricerca dalla 1.9
 
 Il classificatore comune legge i tag dopo il titolo. «ENG SUB ITA» indica audio inglese, mentre «ITA ENG SUB ITA» indica due possibili lingue audio. Commenti, sottotitoli forzati e cartelli restano separati. Le lingue dedotte dal nome sono indizi. Nei risultati molto numerosi la selezione riserva posti alle tracce italiane e inglesi già note, a parità di identificativo e file, entro la scadenza dei dati. Conserva anche le edizioni italiane più leggere. L’ordine finale per profilo resta in AIOStreams.

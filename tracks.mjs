@@ -156,6 +156,17 @@ export function selectFile(torrent,entry,match) {
   return {id:torrent.id,file,multi:videos.length>1};
 }
 
+// Use the same episode grammar on the indexed release and on the actual file.
+// Preserve match offsets for date and episode-range checks in the caller.
+export function episodeCodes(text, movie=false){
+  const standard=[...text.matchAll(/\bS(\d{1,2})[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*(\d{1,3})(?=\b|E\d)/gi)];
+  const local=[...text.matchAll(/\b(?:stagione|season)[ .-]*(\d{1,3})[ .-]*(?:puntata|episodio|episode|ep)[ .-]*(\d{1,3})\b/gi)];
+  const alt=[...text.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
+  // In a movie suffix, short ratios and encoding labels are ambiguous.
+  const numbered=movie?alt.filter(m=>m[2].length>1&&!/^26[456]$/.test(m[2])):alt;
+  return [...standard,...local,...numbered].sort((a,b)=>a.index-b.index);
+}
+
 // An index may label a torrent as the full film while its only actual file
 // is a trailer or an older release. An ambiguous pack is not evidence.
 export function selectionConflict(torrent,row,target){
@@ -167,25 +178,40 @@ export function selectionConflict(torrent,row,target){
   if(!selected.length)return false;
   const normalize=value=>String(value).replace(/[._\s-]+/g,' ').trim().toLowerCase();
   const aliases=target.aliases.map(normalize).filter(Boolean).sort((a,b)=>b.length-a.length);
-  const check=(part,folder=false)=>{
-    const name=normalize(part).replace(/^(?:\[[^\]]{1,60}\]\s*){1,3}/,'');
+  const check=(part,folder=false,path='')=>{
+    const raw=normalize(part);
+    const name=raw.replace(/^(?:\[[^\]]{1,60}\]\s*){1,3}/,'');
     const prefix=aliases.find(a=>name.startsWith(a+' '));
     const suffix=prefix?name.slice(prefix.length).trim():name;
     if(!folder&&isSupplement(suffix))return true;
     if(target.type==='series'){
-      const code=suffix.match(/\b(?:s(\d{1,2}) *(?:e|ep|episode|episodio) *(\d{1,3})|(\d{1,2})x(\d{1,3}))\b/);
+      const code=episodeCodes(suffix)[0];
       if(!folder&&code&&target.imdb!=='tt0887984'&&
-        (+(code[1]??code[3])!==target.season||+(code[2]??code[4])!==target.episode))return true;
+        (+code[1]!==target.season||+code[2]!==target.episode))return true;
       // Check the release year, never a historic year in an episode title.
       // An older film can have a longer subtitle than the catalog alias.
       const before=code?suffix.slice(0,code.index):suffix;
       const release=prefix&&before.match(/\b((?:19|20)\d{2})\b/)?.[1];
       return !!(release&&target.year&&+release<target.year);
     }
+    if(target.type!=='movie')return false;
+    const tags=raw.slice(0,raw.length-name.length);
+    if(episodeCodes(tags+' '+suffix,true).length)return true;
+    if(!target.year)return false;
     const year=prefix&&suffix.match(/^[ (\[]*((?:19|20)\d{2})\b/)?.[1];
-    return !!(year&&target.type==='movie'&&target.year&&+year!==target.year);
+    if(year)return +year!==target.year;
+    // A different film may be named "(2002) Other Title.mkv". Only treat
+    // a leading, bracketed year as evidence when it is unambiguous. Numeric
+    // titles, restorations and mixed dates (including the path) are weak hints.
+    const leading=raw.match(/^(?:\(((?:19|20)\d{2})\)|\[((?:19|20)\d{2})\]) (?=\S)/);
+    if(!leading)return false;
+    const stamp=leading[1]||leading[2];
+    if(+stamp===target.year||aliases.some(a=>a.includes(stamp)))return false;
+    const context=raw+' '+normalize(path);
+    if(/\b(?:restaurat[oa]|restauro|restored|restoration|remaster(?:ed)?|anniversary|reissue)\b/.test(context))return false;
+    return !(context.match(/\b(?:19|20)\d{2}\b/g)||[]).some(y=>y!==stamp);
   };
-  return selected.every(f=>check(baseName(f))||(target.type==='series'&&
+  return selected.every(f=>check(baseName(f),false,f.name)||(target.type==='series'&&
     String(f.name||'').split(/[\\/]/).slice(-3,-1).some(part=>check(part,true))));
 }
 

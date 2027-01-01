@@ -2,16 +2,16 @@
  * External indexers return torrent hashes; AIOStreams Service Wrapping manages TorBox.
  * Access only media you are entitled to download or stream.
  */
-import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams} from './runtime.mjs';
+import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams,fitsRuntime} from './runtime.mjs';
 import {episodeRuntime} from './episode-runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
 import {searchCauldronIT,langTags} from './italian.mjs';
 import {discovery} from './discovery.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
-import {beginInspection,tracksEnabled,trackLabels} from './tracks.mjs';
+import {beginInspection,tracksEnabled,trackLabels,episodeCodes} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.9.0',
+  id: 'org.deepsearch.personale', version: '1.9.1',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -126,22 +126,21 @@ export function verifyRelease(entry, target, requireYear=true) {
   const coded=title.replace(/_/g,' ');
   if (!title || junk.test(coded) || /https?:\/\/|magnet:\?|[\r\n]/i.test(title)) return null;
   if(target.type==='movie' && target.imdb && entry.movieId && entry.movieId!==target.imdb)return null;
-  if (target.type==='movie' && /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*\d{1,3}\b/i.test(coded)) return null;
   const aliases = [...target.aliases].sort((a,b)=>normal(b).length-normal(a).length);
   let rem=null;
   for (const alias of aliases) { rem=matchPrefix(title, alias, aliases); if(rem!==null) break; }
   if (rem===null || previewName(title,rem)) return null;
   if (target.type==='movie') {
+    // Exclude episode codes outside the matched title, including bracket tags.
+    const tags=coded.match(/^\s*(?:\[[^\]]{1,60}\]\s*){1,3}/)?.[0]||'';
+    if(episodeCodes(tags+' '+rem,true).length)return null;
     const year=target.year;
     const releaseYear=(rem.match(/\b(?:19\d{2}|20\d{2})\b/) || [])[0];
     if (year && releaseYear && Number(releaseYear)!==year) return null;
     if (requireYear && year && !releaseYear) return null;
     if (/\b(?:complete|collection|trilogy|duology|pack)\b/i.test(coded)) return null;
   } else {
-    const episodes = [...coded.matchAll(/\bS(\d{1,2})[ .-]*(?:E|EP|EPISODE|EPISODIO)[ .-]*(\d{1,3})\b/gi)];
-    const alt = [...coded.matchAll(/\b(\d{1,2})x(\d{1,3})\b/gi)];
-    const local=[...coded.matchAll(/\b(?:stagione|season)[ .-]*(\d{1,3})[ .-]*(?:puntata|episodio|episode|ep)[ .-]*(\d{1,3})\b/gi)];
-    const codes=[...episodes,...alt,...local];
+    const codes=episodeCodes(coded);
     // Distinguish remakes like Show.1995.S01E01 vs Show.2022.S01E01.
     // Ignore years in the title, suffixes after the episode and broadcast dates.
     const dated=rem.match(/^(19\d{2}|20\d{2}) (?:s\d{1,2}|\d{1,2}x|season |stagione )/);
@@ -1216,7 +1215,7 @@ export function titleVariants(name,type,year) {
 
 // The same release may come from several indexes. Keep the highest ranked
 // filename, a known file selection and the maximum (not sum) of reported seeds.
-export function aggregate(entries,target,env={},knownTracks) {
+function rankedReleases(entries,target,env) {
   const found=new Map();
   const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
   for(const item of entries){
@@ -1243,9 +1242,30 @@ export function aggregate(entries,target,env={},knownTracks) {
     merged.score=rank(merged);
     found.set(hash,merged);
   }
+  return [...found.values()].sort((a,b)=>b.score-a.score);
+}
+
+function inspectedSummary(row,inspection) {
+  const hit=inspection?.results?.get(row.hash);
+  return hit&&(!hit.multi||row.fileIdx===undefined||row.fileIdx===hit.fileId)?hit.summary:null;
+}
+
+function selectReleases(rows,target,env,knownTracks,inspection,reference) {
   const cap=Math.min(160,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
-  const all=[...found.values()].sort((a,b)=>b.score-a.score);
-  if(all.length<=cap)return all;
+  if(rows.length<=cap)return rows;
+  const all=[],deferred=[],measured=new Map(),now=Date.now();
+  for(const row of rows){
+    const saved=knownTracks?.get(row.hash);
+    const summary=inspectedSummary(row,inspection)??
+      (saved?.until>now&&saved.fileIdx===row.fileIdx?saved.summary:null);
+    const seconds=fileSeconds(summary?.durationSeconds)??fileSeconds(row.durationSeconds);
+    if(seconds&&reference&&!fitsRuntime(reference,seconds,row.title)){
+      deferred.push(row);
+      continue;
+    }
+    all.push(row);
+    if(summary?.audio?.length)measured.set(row,summary.audio);
+  }
   // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
   const selected=new Set();
   const reserve=(matches,n,rows=all)=>{
@@ -1256,13 +1276,6 @@ export function aggregate(entries,target,env={},knownTracks) {
   };
   // A file with known Italian audio should not be lost before enrichment
   // just because its name is unlabelled or an index incorrectly says ENG.
-  const measured=new Map(),now=Date.now();
-  for(const row of all){
-    const hit=knownTracks?.get(row.hash);
-    if(hit?.fileIdx!==row.fileIdx||!(hit?.until>now))continue;
-    const audio=hit.summary?.audio;
-    if(audio?.length)measured.set(row,audio);
-  }
   const speaks=(row,code,hint)=>{
     const audio=measured.get(row);
     if(audio?.includes(code))return true;
@@ -1279,7 +1292,14 @@ export function aggregate(entries,target,env={},knownTracks) {
   // Keep distinct multilingual releases as a fallback without marking them ITA.
   reserve(row=>row.tags==='MULTI?',Math.floor(cap/10));
   reserve(()=>true,cap);
-  return all.filter(row=>selected.has(row));
+  // Keep spare slots available to the queue for correcting provider hints.
+  // checkedStreams still enforces the measured runtime on every response.
+  reserve(()=>true,cap,deferred);
+  return rows.filter(row=>selected.has(row));
+}
+
+export function aggregate(entries,target,env={},knownTracks) {
+  return selectReleases(rankedReleases(entries,target,env),target,env,knownTracks);
 }
 
 // A single slow provider must not make AIOStreams discard the whole response.
@@ -1315,15 +1335,18 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
   const lookup=episodeRuntime(target,env,deadline,getJSON).catch(()=>undefined);
   const matches=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
   const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
-  const found=aggregate(entries,target,env,knownTracks);
-  const inspection=await probe?.finish(found,target).catch(()=>null);
+  // finish only joins already-started checks and compares local library names.
+  // Apply the cap afterwards so a newly verified dub can displace a guess.
+  const ranked=rankedReleases(entries,target,env);
+  const inspection=await probe?.finish(ranked,target).catch(()=>null);
   const exact=await lookup;
   report.reference=referenceFor(exact?{...target,runtimeMinutes:exact,runtimeAverage:false}:target);
   report.status=inspection?.status??'off';
+  const eligible=inspection?.conflicts?.size?ranked.filter(x=>!inspection.conflicts.has(x.hash)):ranked;
+  const found=selectReleases(eligible,target,env,knownTracks,inspection,report.reference);
   if(background(env))report.candidates=found.map(candidate);
-  const raw = found.filter(x=>!inspection?.conflicts?.has(x.hash)).map(x=>{
-    const hit=inspection?.results.get(x.hash);
-    const summary=hit&&(!hit.multi||x.fileIdx===undefined||x.fileIdx===hit.fileId)?hit.summary:null;
+  const raw = found.map(x=>{
+    const summary=inspectedSummary(x,inspection);
     const labels=summary?trackLabels(summary,x.source):null;
     const filename=summary?audioFilename(x.title,summary):x.title;
     const description=summary?x.title.replace(/[\u{1F1E6}-\u{1F1FF}]/gu,''):x.title;

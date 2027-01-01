@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{sourceCatalog} from './index.mjs';
-import {inspectFile,languageSummary,trackLabels,selectFile} from './tracks.mjs';
+import worker,{sourceCatalog,verifyRelease} from './index.mjs';
+import {inspectFile,languageSummary,trackLabels,selectFile,selectionConflict} from './tracks.mjs';
 
 const key='dummy-api-credential';
 const env={...Object.fromEntries(sourceCatalog().publicSources.map(x=>['ENABLE_'+x.name.toUpperCase(),'false'])),
@@ -108,6 +108,53 @@ test('file selection rejects ambiguous packs, samples, unfinished files and othe
   assert.ok(!pick([file,sibling],{hash,fileIdx:1}));
   assert.equal(pick([file,sibling,sample]).file.id,0);
   assert.ok(!selectFile({...torrent,download_present:false},{hash},()=>true));
+});
+
+test('movie releases and actual library files reject episode codes outside the title',()=>{
+  const movie={type:'movie',aliases:['Example'],year:1968};
+  const conflict=(name,target=movie)=>selectionConflict({...torrent,files:[{id:0,name}]},{hash},target);
+  for(const name of ['Example.1968.S01E02.mkv','Example.1968.1x02.mkv','Example_1968_Stagione_1_Episodio_2.mkv',
+    'Example.1968.Season.1.Ep.2.mkv','[S01E02] Example.1968.mkv','Example.1968.S01E01E02.mkv']){
+    assert.equal(verifyRelease({title:name},movie),null,name);
+    assert.equal(conflict(name),true,name);
+  }
+  for(const title of ['Example.1968.2x265.mkv','Example.1968.2x1.mkv','Example.1968.1920x1080.mkv']){
+    assert.ok(verifyRelease({title},movie),title);
+    assert.equal(conflict(title),false,title);
+  }
+  for(const alias of ['2001 A Space Odyssey','Example 1x02']){
+    const target={...movie,aliases:[alias]};
+    const title=alias+'.1968.1080p.mkv';
+    assert.ok(verifyRelease({title},target));
+    assert.equal(conflict(title,target),false);
+  }
+});
+
+test('unambiguous bracketed movie years catch a different film even if the index supplied the right title',()=>{
+  const movie={type:'movie',aliases:['La notte dei morti viventi','Night of the Living Dead'],year:1968};
+  const conflict=(files,fileIdx,target=movie)=>selectionConflict({...torrent,files:files.map((name,id)=>({id,name}))},{hash,fileIdx},target);
+  const wrong='(2002) 28 Giorni Dopo - 28 Days Later.mkv', right='La notte dei morti viventi.1968.mkv';
+  assert.ok(conflict([wrong]));
+  assert.ok(conflict(['[2002] 28 Days Later.mkv']));
+  assert.ok(conflict([right,wrong],1));
+  assert.equal(conflict([right,wrong]),false);
+  assert.equal(conflict([right,wrong],0),false);
+  for(const name of [right,'(1968) La notte dei morti viventi.mkv','(2002) Restauro.mkv',
+    '(2002) Night of the Living Dead (1968).mkv','Example.1968/(2002) Release.mkv',
+    '2002.01.01.mkv','Unknown.2002.mkv','[2002-02-01] Release.mkv']){
+    assert.equal(conflict([name]),false,name);
+  }
+  assert.equal(conflict(['(2001) A Space Odyssey.mkv'],undefined,{...movie,aliases:['2001 A Space Odyssey']}),false);
+});
+
+test('library checks handle Italian episode filenames even without duration or audio metadata',()=>{
+  const target={type:'series',aliases:['Example'],season:1,episode:2,year:2022};
+  const conflict=(name,t=target)=>selectionConflict({...torrent,files:[{name,id:0}]},{hash},t);
+  for(const ep of ['Stagione.1.Episodio.3','Stagione 2 Puntata 2','Season_1_EP_3','1x03','S01E03']){
+    assert.ok(conflict('Example.'+ep+'.mkv'),ep);
+  }
+  assert.equal(conflict('Example.Stagione.1.Puntata.2.2001.A.Space.Odyssey.mkv'),false);
+  assert.equal(conflict('Example.Stagione.2.Puntata.2.mkv',{...target,imdb:'tt0887984'}),false);
 });
 test('only matching library hashes can trigger a read and the inspection can be switched off',async t=>{
   const {streams,calls}=await fixture(t,[torrent],['a'.repeat(40)]);
