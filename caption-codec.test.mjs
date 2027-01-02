@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {deflateRawSync, gzipSync} from 'node:zlib';
 import {parseCaptions,renderSrt} from './caption-codec.mjs';
+import {englishSource} from './caption-source.mjs';
 
 const srt = text => Buffer.from('1\r\n00:00:01,001 --> 00:00:03,542\r\n'+text+'\r\n');
 const one = text => [{start:1001,end:3542,text}];
@@ -123,4 +124,68 @@ test('invalid input, nonsensical timestamps and excessive lengths cannot produce
     [{start:-1,end:50,text:'x'}],[{start:0.1,end:50,text:'x'}],[{start:1,end:1,text:'x'}]]) {
     assert.throws(()=>renderSrt(cues));
   }
+});
+
+test('ZIP chooses a compatible episode before inflating and rejects unresolved ties',()=>{
+  const rank=path=>/S01E03/i.test(path)?2:/S01E\d+|forced/i.test(path)?false:1;
+  const wrong=['Serie.S01E02.eng.srt',srt('Wrong')];
+  const plain=['Serie.en.srt',srt('Ambiguous')];
+  const right=['S01E03\\subtitles.en.srt',srt('Correct')];
+  const other=['Serie.S01E03.en.srt',srt('Other cut')];
+  for (const files of [[wrong,plain,right],[right,plain,wrong],[wrong,right]]) {
+    assert.deepEqual(parseCaptions(archive(files),rank),one('Correct'));
+  }
+  for(const files of [[wrong],[wrong,plain],[right,other],[wrong,['Film.forced.eng.srt',srt('Signs')]]]){
+    assert.throws(()=>parseCaptions(archive(files),rank));
+  }
+  assert.deepEqual(parseCaptions(archive([wrong,right])),one('Wrong'));
+  assert.deepEqual(parseCaptions(archive([['Film.en.srt',srt('Hello')]]),()=>true),one('Hello'));
+  assert.throws(()=>parseCaptions(archive([right]),async()=>false));
+  assert.deepEqual(parseCaptions(gzipSync(srt('Hello')),()=>false),one('Hello'));
+});
+
+test('ZIP distinguishes explicit language suffixes from an English directory or title',()=>{
+  const wrong=['English/Example.S01E02.it.srt',srt('Wrong')];
+  const right=['English/Example.S01E02.en-US.srt',srt('Right')];
+  assert.deepEqual(parseCaptions(archive([wrong,right]),()=>2),one('Right'));
+  assert.throws(()=>parseCaptions(archive([wrong]),()=>2));
+});
+
+test('the English source checks Italian episode names inside a shared season folder',async t=>{
+  const cdn='https://subs3.strem.io/en/download/subencoding-stremio-utf8/src-api/file/42';
+  const meta='https://opensubtitles-v3.strem.io/subtitles/series/tt1234567:1:2.json';
+  const listing={subtitles:[{lang:'eng',subtitleFileName:'Show.S01E02',url:cdn}]};
+  const data=archive([
+    ['Show.S01.Complete/Show.Stagione.1.Puntata.3.en.srt',srt('Wrong episode')],
+    ['Show.S01.Complete/Show.Stagione.1.Puntata.2.en.srt',srt('Correct')]
+  ]);
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{
+    calls.push(url);
+    if(url===meta)return Response.json(listing);
+    if(url===cdn)return new Response(data);
+    throw new Error('unexpected request');
+  });
+  assert.deepEqual(await englishSource('series','tt1234567:1:2'),{state:'available',cues:one('Correct')});
+  assert.deepEqual(calls,[meta,cdn]);
+});
+
+test('rejects a timeline that restarts while preserving overlaps and simultaneous speakers',()=>{
+  const subtitle=(start,end,text)=>'00:'+start+'.000 --> 00:'+end+'.000\n'+text;
+  const entries=[subtitle('02:01','02:05','One'),subtitle('02:01','02:03','Two'),subtitle('02:02','02:06','Three')];
+  assert.deepEqual(parseCaptions(Buffer.from(entries.join('\n\n'))).map(c=>c.start),[121000,121000,122000]);
+  assert.throws(()=>parseCaptions(Buffer.from([...entries,subtitle('00:02','00:07','Different cut')].join('\n\n'))));
+});
+
+test('balanced Italian wrapping avoids one-word tails and preserves separate speakers',()=>{
+  const prose='L’ amica è arrivata per il colloquio delle sei.';
+  const dialogue='- A che ora arrivi?\n- Fra mezz’ ora.';
+  const times=[{start:145,end:3440,text:prose},{start:3210,end:5800,text:dialogue}];
+  const result=parseCaptions(Buffer.from(renderSrt(times)));
+  const lines=result[0].text.split('\n');
+  assert.equal(lines.length,2);
+  assert.ok(lines.every(line=>line.length<=42&&line.length>=15));
+  assert.equal(lines.join(' '),'L’amica è arrivata per il colloquio delle sei.');
+  assert.equal(result[1].text,'- A che ora arrivi?\n- Fra mezz’ora.');
+  assert.deepEqual(result.map(c=>[c.start,c.end]),[[145,3440],[3210,5800]]);
 });

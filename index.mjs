@@ -11,7 +11,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels,episodeCodes} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.10.0',
+  id: 'org.deepsearch.personale', version: '1.11.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -1213,12 +1213,13 @@ export function titleVariants(name,type,year) {
   return unique(values);
 }
 
-// Sources and seed counts belong to the torrent. Keep the metadata for each
-// selected file separate, even when a higher-ranked report omits the index.
-function rankedReleases(entries,target,env) {
+const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
+const betterRelease=(a,b)=>a.score>b.score || (a.score===b.score && richness(a.tags)>richness(b.tags));
+
+// Keep explicit indices separate until the exact runtime and library checks
+// have finished. Sources and seed counts still belong to the whole torrent.
+function releaseFiles(entries,target,env) {
   const found=new Map();
-  const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
-  const better=(a,b)=>a.score>b.score || (a.score===b.score && richness(a.tags)>richness(b.tags));
   for(const item of entries){
     if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'') || /^0+$/.test(item.hash)) continue;
     if(item.fileIdx!==undefined&&(!Number.isSafeInteger(item.fileIdx)||item.fileIdx<0))continue;
@@ -1230,7 +1231,7 @@ function rankedReleases(entries,target,env) {
     group.seeders=Math.max(group.seeders,item.seeders||0);
     const prev=group.files.get(item.fileIdx);
     const row={...item,hash,score:rank(item),tags:langTags(matched.remainder)};
-    const [merged,other]=prev&&!better(row,prev)?[prev,row]:[row,prev];
+    const [merged,other]=prev&&!betterRelease(row,prev)?[prev,row]:[row,prev];
     if(other){
       merged.size=merged.size||other.size;
       const seconds=fileSeconds(merged.durationSeconds)??fileSeconds(other.durationSeconds);
@@ -1241,16 +1242,12 @@ function rankedReleases(entries,target,env) {
   }
   const releases=[];
   for(const {files,sources,seeders} of found.values()){
-    let best;
     for(const row of files.values()){
       if(row.fileIdx===undefined&&files.size>1)continue;
-      if(!best||better(row,best))best=row;
+      releases.push({...row,sources,seeders});
     }
-    const release={...best,sources,seeders};
-    release.score=rank(release);
-    releases.push(release);
   }
-  return releases.sort((a,b)=>b.score-a.score);
+  return releases;
 }
 
 function inspectedSummary(row,inspection) {
@@ -1267,21 +1264,59 @@ function allowAudioHint(summary,code) {
   return !['subtitles','forced','commentary','descriptive'].some(k=>summary[k]?.includes(code));
 }
 
-function selectReleases(rows,target,env,knownTracks,inspection,reference) {
-  const cap=Math.min(160,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
-  if(rows.length<=cap)return rows;
-  const all=[],deferred=[],measured=new Map(),now=Date.now();
-  for(const row of rows){
+function rankedReleases(files,knownTracks,inspection,reference){
+  const picked=new Map(),now=Date.now();
+  for(const row of files){
+    if(inspection?.conflicts?.has(row.hash)||inspection?.conflictRows?.has(row))continue;
     const saved=knownTracks?.get(row.hash);
     const summary=inspectedSummary(row,inspection)??
       (saved?.until>now&&saved.fileIdx===row.fileIdx?saved.summary:null);
     const seconds=fileSeconds(summary?.durationSeconds)??fileSeconds(row.durationSeconds);
-    if(seconds&&reference&&!fitsRuntime(reference,seconds,row.title)){
-      deferred.push(row);
-      continue;
+    const offTime=!!(seconds&&reference&&!fitsRuntime(reference,seconds,row.title));
+    const previous=picked.get(row.hash);
+    if(!previous||(previous.offTime&&!offTime)||
+      (previous.offTime===offTime&&betterRelease(row,previous.row)))
+      picked.set(row.hash,{row,summary,seconds,offTime});
+  }
+  const ordered=[...picked.values()];
+  for(const {row} of ordered)row.score=rank(row);
+  return ordered.sort((a,b)=>b.row.score-a.row.score);
+}
+
+function selectReleases(files,target,env,knownTracks,inspection,reference=referenceFor(target)) {
+  const cap=Math.min(160,Math.max(1,Math.floor(Number(env.RESULT_LIMIT)||50)));
+  const ranked=rankedReleases(files,knownTracks,inspection,reference);
+  const rows=ranked.map(item=>item.row);
+  if(rows.length<=cap)return rows;
+  const all=[],seen=new Set(),groups=new Map(),deferred=[],measured=new Map();
+  for(const {row,summary,seconds,offTime} of ranked){
+    if(offTime){deferred.push(row);continue;}
+    if(summary)measured.set(row,summary);
+    // Similar reports under different hashes are still independent sources.
+    // Only defer an apparent copy when competing for limited slots. Never
+    // infer equivalence from a filename or byte count without matching timing.
+    let copy=false;
+    if(seconds&&Number.isSafeInteger(row.size)&&row.size>0){
+      const signature=JSON.stringify([row.title.trim().toLowerCase(),row.size,seconds,
+        summary?.audio,summary?.subtitles,summary?.forced,summary?.commentary,summary?.descriptive]);
+      copy=seen.has(signature);
+      seen.add(signature);
+    }
+    // Diversify within equivalent language slots only. For example, never
+    // displace confirmed Italian audio with a guess or French-only release.
+    const language=summary?.audio?.length&&!summary.audio.includes('und')
+      ? 'audio:'+summary.audio.join('/') : 'hint:'+row.tags;
+    if(copy&&!groups.has(language))groups.set(language,{slots:[],unique:[],copies:[]});
+    const group=groups.get(language);
+    if(group){
+      group.slots.push(all.length);
+      (copy?group.copies:group.unique).push(row);
     }
     all.push(row);
-    if(summary)measured.set(row,summary);
+  }
+  for(const {slots,unique,copies} of groups.values()){
+    const order=unique.concat(copies);
+    slots.forEach((slot,i)=>{all[slot]=order[i];});
   }
   // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
   const selected=new Set();
@@ -1316,7 +1351,7 @@ function selectReleases(rows,target,env,knownTracks,inspection,reference) {
 }
 
 export function aggregate(entries,target,env={},knownTracks) {
-  return selectReleases(rankedReleases(entries,target,env),target,env,knownTracks);
+  return selectReleases(releaseFiles(entries,target,env),target,env,knownTracks);
 }
 
 // A single slow provider must not make AIOStreams discard the whole response.
@@ -1359,13 +1394,12 @@ export async function search(target,env={},deadline=Date.now()+6500,probe=beginI
   const entries=await collectEntries(checks,deadline,rows=>probe?.add(rows,matches));
   // finish only joins already-started checks and compares local library names.
   // Apply the cap afterwards so a newly verified dub can displace a guess.
-  const ranked=rankedReleases(entries,target,env);
-  const inspection=await probe?.finish(ranked,target).catch(()=>null);
+  const files=releaseFiles(entries,target,env);
+  const inspection=await probe?.finish(files,target).catch(()=>null);
   const exact=await lookup;
   report.reference=referenceFor(exact?{...target,runtimeMinutes:exact,runtimeAverage:false}:target);
   report.status=inspection?.status??'off';
-  const eligible=inspection?.conflicts?.size?ranked.filter(x=>!inspection.conflicts.has(x.hash)):ranked;
-  const found=selectReleases(eligible,target,env,knownTracks,inspection,report.reference);
+  const found=selectReleases(files,target,env,knownTracks,inspection,report.reference);
   if(background(env))report.candidates=found.map(candidate);
   const raw = found.map(x=>{
     const summary=inspectedSummary(x,inspection);

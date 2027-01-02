@@ -10,6 +10,16 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Episodi, alternative e sottotitoli dalla 1.11
+
+La selezione finale di un solo file per hash avviene dopo il controllo della durata e dei singoli indici di libreria. Una puntata di 47 minuti può così prevalere su un film di 152 minuti nella stessa raccolta. Quando si raggiunge il limite dei candidati, una copia con nome, dimensione in byte, durata e metadati delle tracce identici può cedere il posto a una variante della stessa lingua. Non cambiano i limiti impostati o la selezione finale del lettore, che può abbinare anche altri add-on.
+
+Per la traduzione automatica il controllo del nome della puntata è esteso ai file interni agli ZIP. Le cronologie che ripartono da zero, i file in conflitto con l’episodio e gli archivi ambigui vengono scartati. Due interlocutori espliciti rimangono separati e le righe italiane vengono bilanciate. I tempi originali sono conservati, anche per battute sovrapposte.
+
+Se la durata del video è stata letta direttamente, si confronta con la fine dell’ultima battuta. Per video di almeno cinque minuti è richiesta una copertura fino ad almeno metà durata. Il ritardo massimo ammesso oltre la durata è il maggiore fra due minuti e l’8 per cento. La regola evita abbinamenti chiaramente incompatibili e non certifica la sincronizzazione. Si applica alla selezione delle tracce inglesi da tradurre con durata nota e al collegamento della traduzione a ogni file, anche in cache. Il lettore può richiedere i sottotitoli per solo ID senza fornire la durata. Le tracce italiane elencate dal fornitore originale vengono controllate solo per nome e metadati.
+
+La cache delle traduzioni passa a it-v2 su richiesta, mantenendo lo stesso limite giornaliero e senza cancellare i dati precedenti. Lo stato timing-mismatch indica che la traccia non corrisponde alla durata rilevata. I collegamenti già emessi restano validi fino alla loro scadenza.
+
 ## Identità del file e ruolo delle tracce dalla 1.10
 
 Quando più fonti segnalano lo stesso torrent, il risultato con indice del file esplicito ha la precedenza sulla voce generica. La durata e le dimensioni si possono integrare soltanto tra segnalazioni dello stesso indice. Le fonti e il numero massimo di seed restano comuni. Così un titolo generico con etichetta 4K non può nascondere la durata incompatibile del file effettivo. Il limite resta un risultato per hash. Senza indice non è sempre possibile distinguere le varianti.

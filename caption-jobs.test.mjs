@@ -241,3 +241,69 @@ test('a legacy checkpoint resumes only untranslated lines, retaining completed t
   await processCaptions(f.queue.shift().body,f.env);
   assert.equal((await f.status()).state,'ready');
 });
+
+const timed=(seconds,extra={})=>{
+  const video=stream();
+  video.behaviorHints.deepSearchTracks.durationSeconds=seconds;
+  Object.assign(video.behaviorHints,extra);
+  return video;
+};
+const spaceCues=(f,lastSecond)=>{
+  for(let i=0;i<f.source.length;i++){
+    const cue=f.source[i];
+    cue.end=Math.round(lastSecond*1000*(i+1)/f.source.length);
+    cue.start=cue.end-1800;
+  }
+};
+
+test('a translation for a 152 minute movie is not attached to a 61 minute episode, even from cache',async t=>{
+  const f=fixture(t,7654112);
+  spaceCues(f,151*60);
+  await processCaptions(f.job,f.env);
+  assert.equal((await f.status()).state,'ready');
+  const film=timed(152*60),episode=timed(61*60),untimed=timed(undefined,{duration:61*60});
+  assert.equal(await f.attach([episode]),'timing-mismatch');
+  assert.equal(await f.attach([film,episode,untimed]),'ready');
+  assert.equal(episode.subtitles,undefined);
+  assert.doesNotMatch(episode.description,/Sub IT IA/);
+  assert.equal(untimed.subtitles.length,1);
+  assert.equal(film.subtitles.length,1);
+  assert.equal(await f.attach([film]),'ready');
+  assert.equal(film.subtitles.length,1);
+  assert.equal(film.description.match(/Sub IT IA/g).length,1);
+  assert.equal(f.prompts.length,1);
+});
+
+test('a trailer-length track does not consume any translation quota when video length is verified',async t=>{
+  const f=fixture(t,7654113);
+  assert.equal(await f.attach([timed(3660),timed(3660),timed(3740),timed(undefined)]),'queued');
+  assert.deepEqual(f.queue[0].body,{...f.job,lengths:[3660,3740]});
+  await processCaptions(f.queue.shift().body,f.env);
+  assert.deepEqual(await f.status(),{state:'timing-mismatch'});
+  assert.equal(f.prompts.length,0);
+  assert.equal([...f.files.keys()].some(k=>k.startsWith('captions-day-')),false);
+});
+test('a translated track may end before credits and keeps its timing on compatible versions',async t=>{
+  const f=fixture(t,7654114);
+  spaceCues(f,55*60);
+  const a=timed(61*60),b=timed(53*60),c=timed(152*60);
+  await f.attach([a,b,c]);
+  await processCaptions(f.queue.shift().body,f.env);
+  assert.equal(await f.attach([a,b,c]),'ready');
+  assert.equal(a.subtitles[0].url,b.subtitles[0].url);
+  assert.equal(c.subtitles,undefined);
+  assert.equal((await f.status()).lastMs,55*60*1000);
+});
+test('the earlier selection schema cannot publish its old unfinished subtitle',async t=>{
+  const f=fixture(t,7654115,{count:449});
+  await processCaptions(f.job,f.env);
+  const job=f.queue.shift().body;
+  const name='caption-work-'+job.ticket;
+  const data=JSON.parse(f.files.get(name).value);
+  data.key=data.key.replace('it-v2-','it-v1-');
+  f.files.set(name,{value:JSON.stringify(data)});
+  await processCaptions(job,f.env);
+  assert.equal(f.prompts.length,12);
+  assert.equal(f.queue.length,0);
+  assert.equal([...f.files.keys()].some(k=>k.startsWith('caption-srt-')),false);
+});

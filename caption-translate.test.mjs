@@ -30,3 +30,24 @@ test('the language guard rejects an English transcript and accepts spoken Italia
   assert.equal(isItalian(['I have to go home. Do you think that we could leave now?']),false);
   assert.equal(isItalian(['Io devo tornare a casa. Che ne dici se ci andiamo ora? Non è tardi.']),true);
 });
+
+test('two speakers remain separate when translation loses line breaks or dashes',()=>{
+  const source=['- Who is there?\n- It is me.'];
+  const expected=['- Chi è?\n- Sono io.'];
+  for(const text of ['- Chi è? - Sono io.', '– Chi è? — Sono io.', '- Chi è?\r\n- Sono io.',
+    '-Chi è?\\n-Sono io.', 'Chi è?\nSono io.', 'Chi è? - Sono io.']){
+    assert.deepEqual(checkedOutput({c0:text},source),expected,text);
+  }
+  assert.deepEqual(checkedOutput({c0:'Sono in ritardo — di nuovo.'},['I am late again.']),['Sono in ritardo — di nuovo.']);
+  assert.deepEqual(checkedOutput({c0:'Temperatura - 10 gradi.'},['Temperature minus ten.']),['Temperatura - 10 gradi.']);
+});
+
+test('a missing speaker or timecode is not a publishable translation',async()=>{
+  const source=['- Who is there?\n- It is me.','Wait here.'];
+  assert.equal(checkedOutput({c0:'- Chi è?',c1:'Aspetta qui.'},source),null);
+  assert.equal(checkedOutput({c0:'00:05:02,100'},['Hello!']),null);
+  let count=0;
+  const ai={run:async()=>{count++;return {response:{c0:'- Chi è?',c1:'Aspetta qui.'}}}};
+  assert.deepEqual(await translateGroup(ai,source,0,true),[null,'Aspetta qui.']);
+  assert.equal(count,1);
+});

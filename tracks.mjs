@@ -302,10 +302,15 @@ export function beginInspection(env,deadline,saved) {
         await Promise.race([complete,new Promise(resolve=>{timer=setTimeout(resolve,Math.min(time,2500));})]);
         clearTimeout(timer);
       }
-      const conflicts=new Set();
-      if(ready)for(const row of rows)if(selectionConflict(ready.get(row.hash),row,target))conflicts.add(row.hash);
+      const conflicts=new Set(),conflictRows=new Set();
+      if(ready)for(const row of rows)if(selectionConflict(ready.get(row.hash),row,target)){
+        conflicts.add(row.hash);
+        conflictRows.add(row);
+      }
+      // One mismatched index need not invalidate a different file of the same torrent.
+      if(conflicts.size)for(const row of rows)if(!conflictRows.has(row))conflicts.delete(row.hash);
       stop();
-      return {results,conflicts,status:results.size?'verified-'+results.size:attempts&&state==='ready'?'timeout':state};
+      return {results,conflicts,conflictRows,status:results.size?'verified-'+results.size:attempts&&state==='ready'?'timeout':state};
     },stop
   };
 }

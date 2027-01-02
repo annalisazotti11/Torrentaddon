@@ -17,7 +17,7 @@ function checksum(bytes) {
 
 // Use the central directory so streamed ZIPs with data descriptors work too.
 // Ignore unrelated files. Only ever inflate a single, unencrypted SRT.
-function unzip(bytes) {
+function unzip(bytes,acceptName) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u16 = i => view.getUint16(i,true), u32 = i => view.getUint32(i,true);
   let end = bytes.length - 22;
@@ -28,6 +28,7 @@ function unzip(bytes) {
   if (!count || count>128 || u16(end+8)!==count || directory+u32(end+12)!==end) invalid();
 
   let pos = directory, english, unnamed, candidates = 0;
+  let selected, score=0, tied=false, rejected=false;
   for (let i=0;i<count;i++) {
     if (pos+46>end || u32(pos)!==0x02014b50) invalid();
     const p = pos, len = u16(p+28);
@@ -38,11 +39,24 @@ function unzip(bytes) {
     if (/^(?:\/|[a-z]:)|(?:^|\/)\.\.(?:\/|$)|[\x00-\x1f]/i.test(path)) invalid();
     candidates++;
     const stem = path.slice(0,-4);
-    if (/(?:^|[\W_])(?:english|eng|en)(?:$|[\W_])/i.test(stem)) english ??= p;
+    const marked=/(?:^|[\W_])(?:english|eng|en)(?:$|[\W_])/i.test(stem);
+    const foreign=/(?:^|[\W_])(?:italian[oa]?|french|spanish|german|portuguese|dutch|russian|japanese|chinese)(?:$|[\W_])|(?:^|[\W_])[a-z]{2,3}(?:[._-](?:sdh|hi|forced))?$/i.test(stem);
+    if(acceptName){
+      // Check the full normalized path before inflating a member. Prefer a
+      // confirmed episode (2) to a generic match (1), then explicit English.
+      const match=acceptName(path);
+      if(match!==true&&match!==1&&match!==2){rejected=true;continue;}
+      // An English directory must not override a different file language.
+      if((!marked&&foreign)||/(?:^|[\W_])(?:it|ita|italian[oa]?|es|esp|spa|spanish|de|deu|ger|german|fr|fra|fre|french|pt|por|portuguese|ru|rus|russian|ja|jpn|japanese|zh|zho|chi|chinese|nl|dut|nld|dutch)(?:[._-](?:sdh|hi|forced))?$/i.test(stem))continue;
+      const rank=Number(match)*2+Number(marked);
+      if(rank>score){score=rank;selected=p;tied=false;}
+      else if(rank===score)tied=true;
+    }else if(marked)english ??= p;
     // A provider queried in English can also return one unlabelled SRT.
-    else if (!/(?:^|[\W_])(?:italian[oa]?|french|spanish|german|portuguese|dutch|russian|japanese|chinese)(?:$|[\W_])|(?:^|[\W_])[a-z]{2,3}(?:[._-](?:sdh|hi|forced))?$/i.test(stem)) unnamed = p;
+    else if (!foreign) unnamed = p;
   }
-  const p = english ?? (candidates===1 ? unnamed : undefined);
+  if(acceptName&&(tied||rejected&&score<4))invalid();
+  const p = acceptName ? selected : english ?? (candidates===1 ? unnamed : undefined);
   if (pos!==end || p===undefined) invalid();
   const flags=u16(p+8), method=u16(p+10), local=u32(p+42);
   const size=u32(p+24), compressed=u32(p+20), len=u16(p+28);
@@ -86,11 +100,11 @@ function check(start,end) {
       start<0 || end<=start || end>=360000000) invalid();
 }
 
-export function parseCaptions(bytes) {
+export function parseCaptions(bytes,acceptName) {
   if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length>maxBytes) invalid();
   let plain = bytes;
   if (bytes[0]===0x1f && bytes[1]===0x8b) plain = gunzipSync(bytes,{maxOutputLength:maxBytes});
-  else if (bytes[0]===0x50 && bytes[1]===0x4b) plain = unzip(bytes);
+  else if (bytes[0]===0x50 && bytes[1]===0x4b) plain = unzip(bytes,acceptName);
   const lines = utf8.decode(plain).replace(/\r\n?/g,'\n').split('\n',50001);
   if (lines.length>50000) invalid();
   const cues=[];
@@ -116,7 +130,9 @@ export function parseCaptions(bytes) {
     if (body.includes('-->')) invalid();
     const text=clean(body);
     if (!text) continue;
-    if (cues.length>=maxCues) invalid();
+    // Overlaps are valid, but a second timeline starting over can interleave
+    // two episodes. Do not sort it into a misleadingly valid subtitle file.
+    if (cues.length>=maxCues||start<cues.at(-1)?.start) invalid();
     cues.push({start,end,text});
   }
   if (!cues.length) invalid();
@@ -129,6 +145,20 @@ function time(ms) {
     .map(two).join(':')+','+String(ms%1000).padStart(3,'0');
 }
 function wrap(line) {
+  // For a cue that fits in two lines, avoid a one-word tail. Prefer a
+  // clause boundary without leaving a short Italian article hanging.
+  if(line.length>42&&line.length<=85){
+    let best,penalty=Infinity;
+    for(let i=line.length-43;i<=42;i++){
+      if(line[i]!==' ')continue;
+      const left=line.slice(0,i);
+      const split=Math.abs(i-(line.length-i-1))+
+        (/(?:^| )(?:il|lo|i|gli|la|le|un|una|di|da|del|delle|della|in|a|per|e|o|con|su)$/i.test(left)?10:0)-
+        (/[.,:;!?…]$/.test(left)?8:0);
+      if(split<penalty){best=i;penalty=split;}
+    }
+    if(best!==undefined)return line.slice(0,best)+'\r\n'+line.slice(best+1);
+  }
   const words=line.split(' '), lines=[];
   let current='';
   for (const word of words) {
@@ -141,7 +171,7 @@ function wrap(line) {
 function italian(line) {
   return wrap(line.replace(/\.{3,}/g,'…').replace(/ +([,.;:!?\u2026])/g,'$1')
     .replace(/(\p{L})'(?=\p{L})/gu,'$1’').replace(/\b(po)'(?=\W|$)/gi,'$1’')
-    .replace(/\b(l|d|all|dall|dell|nell|sull|un|quest|quell|c)['’] +(?=\p{L})/giu,'$1’')
+    .replace(/\b(l|d|all|dall|dell|nell|sull|un|quest|quell|c|mezz)['’] +(?=\p{L})/giu,'$1’')
     .replace(/"([^"]+)"/g,'«$1»'));
 }
 

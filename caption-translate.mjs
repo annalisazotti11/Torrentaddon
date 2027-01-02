@@ -32,16 +32,31 @@ function decode(value){
     typeof Object.values(out)[0]==='object')out=Object.values(out)[0];
   return out;
 }
+// Restore speaker breaks only where the source clearly marks separate
+// speakers. A surviving fragment with a valid cN key is not a full cue.
+function dialogue(text,source){
+  const marker=/^[-–—]\s*/u;
+  const turns=source.split('\n');
+  if(turns.length<2||!turns.every(s=>marker.test(s)&&/\p{L}/u.test(s)))return text;
+  const parts=text.split(/\n|[ \t]+[-–—][ \t]+(?=[^\d\s])/u);
+  if(parts.length!==turns.length)return null;
+  const lines=parts.map(part=>part.trim().replace(marker,''));
+  if(lines.some(s=>!s))return null;
+  return lines.map(s=>'- '+s).join('\n');
+}
 export function checkedOutput(value,lines){
   const out=decode(value);
   if(!out||Array.isArray(out)||typeof out!=='object'||Object.keys(out).length!==lines.length)return null;
   const result=[];
   let same=0,prose=0;
   for(let i=0;i<lines.length;i++){
-    const text=out['c'+i];
-    if(typeof text!=='string'||!text.trim()||text.length>Math.min(1100,lines[i].length*3+65)||
-       /[<>\x00-\x08\x0b-\x1f\u202a-\u202e]|https?:|www\.|-->|\{\\/i.test(text))return null;
-    const clean=text.replace(/\s*\n\s*/g,'\n').trim();
+    const raw=out['c'+i];
+    if(typeof raw!=='string'||!raw.trim()||raw.length>Math.min(1100,lines[i].length*3+65))return null;
+    const text=raw.replace(/\r\n|\\n/g,'\n').replace(/\s*\n\s*/g,'\n').trim();
+    if(/[<>\x00-\x08\x0b-\x1f\u202a-\u202e]|https?:|www\.|-->|\{\\/i.test(text)||
+       /^(?:\d{1,2}:)?\d\d:\d\d[.,]\d{3}$/m.test(text))return null;
+    const clean=dialogue(text,lines[i]);
+    if(!clean)return null;
     if(lines[i].length>=16&&/[a-z]{3} .*?[a-z]{2}/i.test(lines[i])){
       prose++;
       if(normalize(lines[i])===normalize(clean))same++;

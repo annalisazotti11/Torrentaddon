@@ -1,4 +1,5 @@
-import {englishSource} from './caption-source.mjs';
+import {englishSource,supportedCues} from './caption-source.mjs';
+import {fileSeconds} from './runtime.mjs';
 import {cueGroups,translateGroup,isItalian,repairCue} from './caption-translate.mjs';
 import {renderSrt} from './caption-codec.mjs';
 
@@ -9,7 +10,8 @@ const valid=(type,id)=>typeof id==='string'&&!/^tt0+(?=:|$)/.test(id)&&(
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const keyFor=async(type,id)=>{
   const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(type+'/'+id));
-  return 'it-v1-'+Array.from(new Uint8Array(raw),n=>n.toString(16).padStart(2,'0')).join('');
+  // v1 did not validate the name of the episode inside subtitle archives.
+  return 'it-v2-'+Array.from(new Uint8Array(raw),n=>n.toString(16).padStart(2,'0')).join('');
 };
 const save=(kv,key,value,expirationTtl)=>kv.put(key,JSON.stringify(value),{expirationTtl});
 const stateOf=async(kv,key)=>kv.get(key,{type:'json',cacheTtl:30});
@@ -17,7 +19,17 @@ const json=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status
   'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':'*','Cache-Control':'no-store',...extra}});
 const recent=new Map();
 
-async function requestTrack(type,id,env,origin,start){
+// A timestamp is not a runtime. Allow credits, late dialogue and PAL speedup.
+// Ignore unknown lengths, never stretch lines to fit an incompatible edition.
+function timeFits(seconds,lastMs){
+  if(!fileSeconds(seconds)||!Number.isFinite(lastMs)||lastMs<=0)return true;
+  const end=lastMs/1000;
+  if(end>seconds+Math.max(120,seconds*0.08))return false;
+  return seconds<300||end>=seconds*0.5;
+}
+const duration=s=>fileSeconds(s.behaviorHints?.deepSearchTracks?.durationSeconds);
+
+async function requestTrack(type,id,env,origin,start,lengths=[]){
   if(!active(env)||!valid(type,id))return {state:'off'};
   try{
     const key=await keyFor(type,id);
@@ -25,14 +37,14 @@ async function requestTrack(type,id,env,origin,start){
     if(info?.state==='ready'&&uuid.test(info.handle)){
       const sub={id:'it-auto-'+info.handle,lang:'ita',label:'Italiano · traduzione automatica EN → IT',
         url:origin+'/captions/'+info.handle+'.srt'};
-      return {state:'ready',sub};
+      return {state:'ready',sub,lastMs:info.lastMs};
     }
     if(info)return {state:info.state};
     if(!start)return {state:'idle'};
     if(recent.get(key)>Date.now())return {state:'queued'};
     if(recent.size>=128)recent.delete(recent.keys().next().value);
     recent.set(key,Date.now()+90000);
-    try{await env.CAPTION_JOBS.send({kind:'it-captions',type,id});}
+    try{await env.CAPTION_JOBS.send({kind:'it-captions',type,id,...(lengths.length?{lengths}:{})});}
     catch{recent.delete(key);throw new Error('queue');}
     return {state:'queued'};
   }catch{return {state:'unavailable'};}
@@ -48,15 +60,20 @@ export async function attachCaptions(streams,env,type,id,origin){
   if(!playable.length)return 'idle';
   // A stream search can trigger work only for a file already available, with
   // no known Italian alternative. Players may request a translation directly.
-  const info=await requestTrack(type,id,env,origin,!streams.some(hasIT));
+  const lengths=[...new Set(playable.map(duration).filter(Boolean))].slice(0,160);
+  const info=await requestTrack(type,id,env,origin,!streams.some(hasIT),lengths);
+  let matched=false;
   if(info.sub)for(const stream of playable){
+    if(!timeFits(duration(stream),info.lastMs))continue;
+    matched=true;
+    if(stream.subtitles?.some(s=>s.id===info.sub.id))continue;
     stream.subtitles=[...(stream.subtitles||[]),info.sub];
     const hints=stream.behaviorHints;
     hints.indexer=(hints.indexer||'DeepSearch')+' · Sub IT IA';
     hints.deepSearchExternalIT='auto';
     stream.description+=' · Sub IT IA';
   }
-  return info.state;
+  return info.sub&&!matched?'timing-mismatch':info.state;
 }
 
 // The public-facing URL is a random, short-lived, read-only SRT capability.
@@ -102,11 +119,15 @@ export async function processCaptions(job,env){
     if(step){
       if(!uuid.test(job.ticket))return;
       snapshot=await stateOf(kv,'caption-work-'+job.ticket);
+      if(snapshot?.key?.startsWith('it-v1-'))return;
       if(!snapshot||snapshot.key!==key||snapshot.step!==step)throw new Error('checkpoint');
     }else{
-      const data=await englishSource(type,id);
-      if(data.state!=='available')return save(kv,key,{state:data.state},data.state==='italian'?day:3600);
-      if(data.cues.length<12||data.cues.length>3200||data.cues.at(-1).end<60000)
+      const lengths=Array.isArray(job.lengths)?job.lengths.slice(0,160).filter(fileSeconds):[];
+      const acceptTimes=cues=>!lengths.length||lengths.some(n=>timeFits(n,cues.at(-1).end));
+      const data=await englishSource(type,id,acceptTimes);
+      if(data.state!=='available')return save(kv,key,{state:data.state},
+        data.state==='italian'?day:data.state==='timing-mismatch'?180:3600);
+      if(!supportedCues(data.cues))
         return save(kv,key,{state:'unsupported'},3600);
       const groups=cueGroups(data.cues);
       if(groups.length>120)return save(kv,key,{state:'unsupported'},3600);

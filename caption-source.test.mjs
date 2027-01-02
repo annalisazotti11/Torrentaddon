@@ -103,3 +103,101 @@ test('empty list is distinct from a service failure, with no error detail leakag
   while (replies.length) await assert.rejects(lookup(),unavailable);
   await assert.rejects(lookup(),unavailable);
 });
+
+test('accepts a single, matching Italian episode code without server season fields',async t=>{
+  const names=['Show.Stagione.1.Puntata.2.it.srt','Show_Stagione_01_Episodio_02.it.srt','Show.S01Episodio02.it.srt'];
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{
+    calls.push(url);
+    return Response.json({subtitles:[{lang:'ita',url:file(10),subtitleFileName:names.shift()}]});
+  });
+  while(names.length) assert.deepEqual(await lookup(),{state:'italian'});
+  assert.equal(calls.length,3);
+});
+
+test('wrong episodes and compilations cannot suppress the English fallback or use download slots',async t=>{
+  const invalid=['Show.Stagione.1.Episodio.3','Show.Stagione 02 Puntata 2','Show.S01EP02-E03',
+    'Show.1x02-03','Show.1x02x03','Show.1x02 & 03','Show.S01E02 + E03','Show.S01E02_E03',
+    'Show.Stagione 1 Episodi 2-4','Show.S01E02 to 04','Show.Stagione 1 completa',
+    'Show.S01E02.S02E02','Show.S01E02.Puntata_03','Show.S02.E02','Show.E03','Show.Season 2',
+    'Show.S01.Complete','Show.S01E02.Sample','Show.S01E02.Trailer','Show.S01E02.Clip.2',
+    'Show.S01E02.Scene.Tagliate','Show.S01E02.Director.Commentary','Show.S01E02.Commento.del.regista'];
+  const calls=mocked(t,[
+    ...invalid.map((name,i)=>row(100+i,{subtitleFileName:name+'.en.srt'})),
+    ...invalid.map((name,i)=>row(200+i,{lang:'ita',subtitleFileName:name+'.it.srt'})),
+    row(10)],{[file(10)]:srt('Good.')});
+  assert.deepEqual(await lookup(),expected('Good.'));
+  assert.deepEqual(calls.map(x=>x.url),[endpoint+'series/'+series+'.json',file(10)]);
+});
+
+test('ignores partial and forced Italian labels without rejecting non-forced captions',async t=>{
+  const partial=[{is_forced:true},{isForced:' TRUE '},{foreignPartsOnly:'True'},
+    {label:'Solo scritte'},{label:'Solo canzoni'},{label:'Cartelli e canzoni'},
+    {label:'Foreign dialogue only'},{label:'Foreign parts only'},{label:'Italian.Commento.audio'}];
+  const calls=mocked(t,[...partial.map((meta,i)=>row(90+i,{...meta,lang:'ita'})),
+    row(10,{subtitleFileName:'Show.S01E02-1080p.en.srt',label:'English CC (not forced)'})],
+    {[file(10)]:srt('Good.')});
+  assert.deepEqual(await lookup(),expected('Good.'));
+  assert.equal(calls.length,2);
+});
+
+test('movie subtitle metadata rejects episodes, extras and different explicit movie IDs',async t=>{
+  const invalid=['Show.Stagione.1.Episodio.2','Show.Puntata.02','Movie.2021.Trailer',
+    'Movie.Clip','Movie.2019.Making.Of','Movie.2021.tt9999999','Movie.2021.Dietro.Le.Quinte'];
+  const calls=mocked(t,[...invalid.map((name,i)=>({url:file(30+i),lang:'ita',subtitleFileName:name+'.it.srt'})),
+    {url:file(77),lang:'ita',imdb_id:'tt9999999'},
+    {url:file(10),lang:'eng',subtitleFileName:'Movie.2021.tt1234567.1920x1080.en.srt'}],
+    {[file(10)]:srt('Good.')});
+  assert.deepEqual(await englishSource('movie',movie),expected('Good.'));
+  assert.equal(calls.length,2);
+});
+
+test('a title word before a code, complete CC, and disabled forced flag are legitimate',async t=>{
+  const calls=mocked(t,[row(10,{lang:'it',label:'CC non forzati',forced:'false',
+    subtitleFileName:'Trailer.Park.Show.S01E02.1080p.it.srt',movieReleaseName:'Show.Stagione.1.Puntata.2-720p'})]);
+  assert.deepEqual(await lookup(),{state:'italian'});
+  assert.equal(calls.length,1);
+});
+
+const timed=(step,text,count=14)=>Array.from({length:count},(_,i)=>{
+  const stamp=seconds=>new Date(seconds*1000).toISOString().slice(11,19)+',000';
+  return [i+1,stamp(i*step)+' --> '+stamp(i*step+2),text].join('\n');
+}).join('\n\n');
+test('unsupported brief or sparse captions cannot beat a translatable file by character count',async t=>{
+  for(const [id,bad] of [[11,timed(3,'Very wordy synopsis.')],[12,timed(40,'Very wordy synopsis.',4)]]){
+    const fetches=t.mock.method(globalThis,'fetch',async url=>url===file(10)?new Response(timed(5,'Yes.')):
+      url===file(id)?new Response(bad):Response.json({subtitles:[row(id),row(10)]}));
+    const data=await lookup();
+    assert.equal(data.cues?.[0]?.text,'Yes.');
+    fetches.mock.restore();
+  }
+});
+
+test('acceptTimes selects compatible timings, and rejects all mismatches distinctly',async t=>{
+  const mocks=[timed(5,'Yes.'),timed(10,'A much longer dialogue.')];
+  t.mock.method(globalThis,'fetch',async url=>url===file(10)?new Response(mocks[0]):
+    url===file(11)?new Response(mocks[1]):Response.json({subtitles:[row(10),row(11)]}));
+  const chosen=await englishSource('series',series,cues=>cues.at(-1).end<100000);
+  assert.equal(chosen.cues?.at(-1)?.end,67000);
+  assert.deepEqual(await englishSource('series',series,()=>false),{state:'timing-mismatch'});
+});
+
+test('an unusable backup does not mask a timing mismatch or trigger another download',async t=>{
+  const calls=mocked(t,[row(10),row(11),row(12)],{[file(10)]:timed(5,'Yes.'),[file(11)]:srt('Bad.')});
+  assert.deepEqual(await englishSource('series',series,()=>false),{state:'timing-mismatch'});
+  assert.equal(calls.length,3);
+});
+
+test('season-pack label is safe only with an exact subtitle name and no conflicting range',async t=>{
+  const names=['Show.S01.Complete','Show.Stagione 1 Episodi 3-4','Show.Stagione 2 completa','Show.S01.Complete'];
+  const labels=['Show.S01E02.en.srt','Show.S01E02.en.srt','Show.S01E02.en.srt','Show.en.srt'];
+  t.mock.method(globalThis,'fetch',async url=>url===file(10)?new Response(srt('Correct.')):
+    Response.json({subtitles:[row(10,{movieReleaseName:names.shift(),subtitleFileName:labels.shift()})]}));
+  assert.deepEqual(await lookup(),expected('Correct.'));
+  while(names.length) assert.deepEqual(await lookup(),{state:'no-english'});
+});
+test('a movie title numbered Episode 1 is not an explicit TV season and episode',async t=>{
+  mocked(t,[{lang:'eng',url:file(10),subtitleFileName:'Space.Saga.Episode.1.1999.en.srt'}],
+    {[file(10)]:srt('Correct.')});
+  assert.deepEqual(await englishSource('movie',movie),expected('Correct.'));
+});
