@@ -131,19 +131,19 @@ test('descriptive-only results round-trip through the queue and cache with stric
   const saved=await loadTracks(config,type,id);
   assert.equal(saved.hits.size,1);
   assert.deepEqual(saved.hits.get(rows[0].hash).summary,streams[0].behaviorHints.deepSearchTracks);
-  assert.match([...storage.keys()][0],/^tracks-v3-[a-f0-9]{64}$/);
+  assert.match([...storage.keys()][0],/^tracks-v4-[a-f0-9]{64}$/);
 });
-test('a pending v2 job reuses candidates but cannot restore its old audio classification',async t=>{
+test('a pending v3 job reuses candidates but cannot restore its old audio classification',async t=>{
   const {config,storage,calls}=fixture(t,[[items[3]]]);
   const id='tt1234567:1:1',type='series',row={hash:items[3].hash};
   const summary={audio:['it'],subtitles:[],forced:[],commentary:[]};
   const initial=[{...row,origin:'file',summary,until:Date.now()+10000}];
-  await processJob({id,type,rows:[row],initial},config,async()=>({}),()=>true);
+  await processJob({id,type,rows:[row],initial,trackSchema:3},config,async()=>({}),()=>true);
   assert.equal(calls.filter(u=>u.href===link).length,1);
   assert.deepEqual((await loadTracks(config,type,id)).hits.get(row.hash).summary.audio,['de']);
   const [key]=storage.keys();
   storage.delete(key);
-  storage.set(key.replace('tracks-v3-','tracks-v2-'),JSON.stringify({hits:initial}));
+  storage.set(key.replace('tracks-v4-','tracks-v3-'),JSON.stringify({hits:initial}));
   assert.equal((await loadTracks(config,type,id)).hits.size,0);
 });
 test('community lookup failures leave available file tags intact',async t=>{

@@ -16,6 +16,42 @@ const pack = /(?:📦|\b(?:packs?|box[ .-]*set|complete\w*|complet[aoie]|collect
 const invalidFile = /\.(?:srt|vtt|ass|sub$|idx|nfo|txt|pdf|zip|7z|rar|r\d\d|iso|exe|bat|cmd|msi|lnk|url|js|mp3|flac|m4a|torrent)\b/i;
 const episode = /\b(?:s(\d{1,2})\s*(?:e|ep|episode|episodio)\s*(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:season|stagione)\s+(\d{1,2})\s+(?:ep|episode|episodio|puntata)\s+(\d{1,3}))\b/gi;
 
+// Keep the same five optional slots and use only aliases that the release
+// verifier already accepts. Share the slots among up to three Italian titles.
+// When the title is international, vary the audio keyword instead.
+export function italianLookupTerms(target, normal) {
+  const [main] = target.aliases;
+  const valid = name => typeof name === 'string' && normal(name).length >= 2 &&
+    !/[\p{Cc}\p{Cf}]|:\/\/|magnet:\?/iu.test(name) && target.aliases.includes(name);
+  if (!valid(main)) return [];
+  const series = target.type === 'series';
+  const pad = n => String(n).padStart(2, '0');
+  const suffix = series ? 'S'+pad(target.season)+'E'+pad(target.episode) : target.year;
+  const alt = series ? target.season+'x'+pad(target.episode) : suffix;
+  const term = (name, code, hint) => [name.trim(),code,hint].filter(Boolean).join(' ');
+  const seen = new Set([normal(main)]), local = [];
+  for (const name of [target.italianName, ...(target.italianAliases || [])]) {
+    if (!valid(name) || seen.has(normal(name))) continue;
+    seen.add(normal(name));
+    local.push(name);
+  }
+  // Never send a truncated title without its year / episode. If all Italian
+  // names are too long, leave these optional slots unused as before.
+  const short = local.filter(name => term(name,suffix).length <= 110);
+  if (local.length && !short.length) return [];
+  const first = short[0] || main;
+  const hint = short.length ? '' : 'ITA';
+  const withE = first.replace(/\s*&\s*/g,' e ');
+  const second = short[1] || (withE !== first && valid(withE) ? withE : first);
+  const otherHint = second === main ? 'ITALIAN' : '';
+  const extra = code => {
+    const q = term(second,code,otherHint);
+    return q.length <= 110 ? q : term(first,code,hint);
+  };
+  const primary = term(first,suffix,hint);
+  return [primary,term(first,alt,hint),extra(suffix),extra(alt),short[2] ? term(short[2],suffix) : primary];
+}
+
 function mediaId(target) {
   if (typeof target?.imdb !== 'string' || !/^tt\d{6,12}$/.test(target.imdb)
       || !Array.isArray(target.aliases) || !target.aliases.length) return null;
@@ -34,6 +70,11 @@ function mediaId(target) {
 export function langTags(suffix) {
   // Keep the "audio" in these labels from opening a new list of dubs.
   const words = suffix
+    // Split whole compound labels only. Keep the existing rules for negative
+    // markers, subtitle lists, and descriptive/commentary tracks.
+    .replace(/\bitaeng\b/g,'ita eng').replace(/\bengita\b/g,'eng ita')
+    .replace(/\b(audio|dub|dubbed)(ita|eng|italian|italiano|english|inglese)\b/g,'$1 $2')
+    .replace(/\b(ita|eng|italian|italiano|english|inglese)(audio|dub|dubbed)\b/g,'$1 $2')
     .replace(/\b(?:audio ?(?:descriptions?|descrizion[ei])|descrizione audio|described audio)\b/g,'audiodescription')
     .replace(/\b(?:(?:directors? (?:s )?)?(?:audio )?commentar(?:y|ies)|(?:audio )?comment[oi](?: audio)?(?: del regista)?)\b/g,'commentary')
     .replace(/\b(?:closed ?caption(?:s|ing)?|sottotitoli per (?:i )?non udenti)\b/g,'cc')

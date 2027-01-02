@@ -10,6 +10,16 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Recupero delle tracce italiane dalla 1.12
+
+Il controllo degli indici avviene prima del confronto delle lingue. Se due file di uno stesso pacchetto rappresentano la puntata richiesta e hanno durate compatibili, la presenza di audio italiano misurato può far scegliere il file che lo contiene. Il limite complessivo dei risultati non cambia. Dopo le quote dedicate a italiano, inglese e copie multilingue, gli altri posti disponibili vengono usati prima per le tracce IT e EN rilevate. L’ordinamento finale viene applicato dal profilo AIOStreams.
+
+Con l’espansione italiana attiva, il modulo `italian-titles.mjs` associa 105 ID al titolo italiano per il tipo di opera corretto, anche in assenza di TMDB. Per questi nomi rimangono obbligatori i controlli su anno del film o puntata. Le ricerche aggiuntive si distribuiscono tra le varianti convalidate. Quando il titolo della serie non cambia tra le lingue, TSP può usare la seconda ricerca per la variante con ITA. Nessuna nuova chiave, richiesta a pagamento o fonte aggiuntiva.
+
+ITAENG, AudioITA e sigle simili sono solo indizi. Il riconoscimento delle tracce gestisce anche campi lingua con spazi, codici come it_IT e file MOV con codice italiano QuickTime. La classificazione conserva separati commenti, audiodescrizioni e sottotitoli. Le informazioni sulle tracce vengono aggiornate su richiesta in `tracks-v4` senza eliminare le chiavi precedenti.
+
+Il controllo dell’episodio scarta ulteriori intervalli italiani e anni precedenti alla serie nascosti dopo indicazioni di lingua o qualità. L’assenza di una durata misurata riduce le possibilità di identificare un file etichettato male. Le fonti fornite da altri add-on restano indipendenti.
+
 ## Episodi, alternative e sottotitoli dalla 1.11
 
 La selezione finale di un solo file per hash avviene dopo il controllo della durata e dei singoli indici di libreria. Una puntata di 47 minuti può così prevalere su un film di 152 minuti nella stessa raccolta. Quando si raggiunge il limite dei candidati, una copia con nome, dimensione in byte, durata e metadati delle tracce identici può cedere il posto a una variante della stessa lingua. Non cambiano i limiti impostati o la selezione finale del lettore, che può abbinare anche altri add-on.

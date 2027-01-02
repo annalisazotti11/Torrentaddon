@@ -93,8 +93,14 @@ export function parseMatroskaTracks(bytes) {
     });
     check(type > 0 && type <= 254 && codec && /^[\x21-\x7e]+$/.test(codec));
     if (!enabled || (type !== 2 && type !== 17)) return null;
-    const language = ietf ?? iso ?? 'und';
+    // Some muxers serialize locale tags (it_IT) or pad a fixed-size field
+    // with spaces. Accept these in the actual language field only. Keep the
+    // BCP 47 field authoritative, including an explicit "und".
+    const language = (ietf ?? iso ?? 'und').trim()
+      .replace(/^([a-z]{2,3})_([a-z]{2}|\d{3})$/i, '$1-$2');
     check(/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/.test(language));
+    // Contradictory CodecID and TrackType cannot confirm a dub.
+    check(!(type === 2 && /^[SV]_/.test(codec)));
     return { type: type === 2 ? 'audio' : 'subtitle', language, name, codec,
       forced, default: isDefault, ...(commentary && {commentary}),
       ...(type === 2 && visualImpaired && {visualImpaired}) };

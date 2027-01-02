@@ -5,13 +5,14 @@
 import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams,fitsRuntime} from './runtime.mjs';
 import {episodeRuntime} from './episode-runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
-import {searchCauldronIT,langTags} from './italian.mjs';
+import {searchCauldronIT,langTags,italianLookupTerms} from './italian.mjs';
+import {localTitles} from './italian-titles.mjs';
 import {discovery} from './discovery.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels,episodeCodes} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.11.0',
+  id: 'org.deepsearch.personale', version: '1.12.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -100,7 +101,7 @@ function matchPrefix(release, alias, aliases=[]) {
   let rest=releaseN.slice(name.length).trim();
   if(!rest) return '';
   const validStart = value => markers.test(value.split(' ')[0])
-    || /^(?:italiano|multiaudio|multi\d{1,2}|s\d{1,2}(?:ep|episodio|episode)\d{1,3})\b/.test(value)
+    || /^(?:italiano|itaeng|engita|(?:audio|dub|dubbed)ita|ita(?:audio|dub|dubbed)|multiaudio|multi\d{1,2}|s\d{1,2}(?:ep|episodio|episode)\d{1,3})\b/.test(value)
     || /^(?:\d{1,2}\s+\d{1,2}\s+20\d{2})\b/.test(value)
     // Italian broadcast releases frequently begin 'Puntata del ...' instead of SxxEyy.
     || /^(?:(?:la|il)\s+)?(?:puntata|episodio|episode)(?:\s+(?:del|dell|di|of))?\s+/i.test(value)
@@ -144,10 +145,24 @@ export function verifyRelease(entry, target, requireYear=true) {
     // Distinguish remakes like Show.1995.S01E01 vs Show.2022.S01E01.
     // Ignore years in the title, suffixes after the episode and broadcast dates.
     const dated=rem.match(/^(19\d{2}|20\d{2}) (?:s\d{1,2}|\d{1,2}x|season |stagione )/);
-    const leadingYear=rem.match(/^(19\d{2}|20\d{2})\b/)?.[1];
-    if(codes.length && leadingYear && target.year && +leadingYear<target.year)return null;
     if(codes.length && dated && target.year && +dated[1]!==target.year &&
       dated[1]!==target.airedDate?.slice(0,4))return null;
+    // Work on the suffix after the full alias. A language or codec tag can
+    // precede the release year, while a year after SxxEyy can be the episode title.
+    const suffixCode=episodeCodes(rem)[0];
+    const leadingYear=rem.match(/^(19\d{2}|20\d{2})\b/)?.[1];
+    if(codes.length && !suffixCode && leadingYear && target.year && +leadingYear<target.year)return null;
+    if(suffixCode){
+      const before=rem.slice(0,suffixCode.index).replace(/\b\d{3,4}\s*x\s*\d{3,4}\b/g,'');
+      if(target.year && (before.match(/\b(?:19|20)\d{2}\b/g)||[]).some(y=>+y<target.year))return null;
+      const tail=rem.slice(suffixCode.index+suffixCode[0].length).trim();
+      // Italian episode ranges have the same ambiguity as "E01 to E03".
+      // A repeated full episode label is fine if it agrees with the code.
+      const range=tail.match(/^(?:a|al) (e(?:p(?:isodio)?)? ?|puntata )?(\d{1,3})(?: (.*))?$/);
+      if(range && (range[1]||/^0\d/.test(range[2])||!range[3]||markers.test(range[3].split(' ')[0])))return null;
+      const repeated=tail.match(/^(?:puntata|episodio|episode) *(\d{1,3})(?: |$)/);
+      if(repeated && +repeated[1]!==+suffixCode[2])return null;
+    }
     if(codes.length>1 || /\bS\d{1,2}[ .-]*(?:E|EP|EPISODE|EPISODIO)\d{1,3}E\d/i.test(coded))return null;
     if(codes.some(m=>/^[ .]*(?:(?:to|through|-|&|\+)[ .-]*(?:e|ep)?|ep?)[ .-]*\d{1,3}\b/i.test(coded.slice(m.index+m[0].length))))return null;
     const matches = codes.map(m => [+m[1],+m[2]]);
@@ -181,7 +196,10 @@ function fromResult(item, source) {
   const seeders=num(item.liveSeeders ?? item.seeders ?? item.seeds ?? item.seed) || 0;
   const size=num(item.bytes ?? item.size_bytes ?? item.size ?? item.filesize ?? item.file_size);
   const published=item.createdAt || item.date || item.published || item.publishDate || item.timestamp || item.date_released_unix;
-  const fileIdx=num(item.fileIdx ?? item.file_idx);
+  const rawIndex=item.fileIdx ?? item.file_idx;
+  const fileIdx=typeof rawIndex==='number'||typeof rawIndex==='string'&&/^\d+$/.test(rawIndex)
+    ? Number(rawIndex):undefined;
+  if(fileIdx!==undefined&&(!Number.isSafeInteger(fileIdx)||fileIdx<0))return null;
   const movieId=String(item.imdb_id??item.imdbId??item.imdb_code??'').trim();
   const duration=fileSeconds(item.durationSeconds)??fileSeconds(item.duration_seconds)??fileSeconds(item.behaviorHints?.duration);
   return {title, hash, seeders, size, published, fileIdx, source,
@@ -615,6 +633,7 @@ export function parseTorBoxSearchJSON(payload){
   const rows=Array.isArray(data?.torrents)?data.torrents:Array.isArray(data)?data:[];
   return rows.slice(0,160).map(x=>fromResult({
     title:x.raw_title||x.name||x.title,
+    fileIdx:x.fileIdx??x.file_idx,
     hash:x.hash||x.info_hash||x.infoHash,
     magnet:x.magnet,
     size_bytes:x.size,seeders:x.last_known_seeders??x.seeders,
@@ -650,6 +669,7 @@ export function parseTSPJSON(payload){
   const rows=Array.isArray(payload?.torrents)?payload.torrents:[];
   return rows.slice(0,160).map(x=>fromResult({
     title:x.name||x.title,hash:x.infoHash||x.info_hash||x.hash,
+    fileIdx:x.fileIdx??x.file_idx,
     magnet:x.magnet||x.magnet_uri,seeders:x.seeders??x.seeds,
     size_bytes:x.size_bytes||x.sizeBytes||x.size,
     imdb_id:x.imdb_id??x.imdbId,durationSeconds:x.duration_seconds??x.durationSeconds,
@@ -890,19 +910,8 @@ async function searchCustomJSON(q,feed){
 // is a search term only: language evidence still comes from each result.
 function italianLookups(target, queries, checks, env) {
   if (env.ENABLE_ITALIAN_EXPANSION !== 'true' || queries.length < 2) return [];
-  const [main] = target.aliases;
-  const valid = name => typeof name === 'string' && normal(name).length >= 2 &&
-    !/[\r\n]|:\/\/|magnet:\?/i.test(name) && target.aliases.includes(name);
-  if (!valid(main)) return [];
-  const localized = [target.italianName, ...(target.italianAliases || [])]
-    .find(name => valid(name) && normal(name) !== normal(main));
-  const title = (localized || main).trim();
-  const series = target.type === 'series';
-  const pad = n => String(n).padStart(2, '0');
-  const suffix = series ? 'S'+pad(target.season)+'E'+pad(target.episode) : target.year;
-  const hint = localized ? '' : 'ITA';
-  const query = [title, suffix, hint].filter(Boolean).join(' ');
-  const alt = series ? [title, target.season+'x'+pad(target.episode), hint].filter(Boolean).join(' ') : query;
+  const [query,alt,other,otherAlt,last]=italianLookupTerms(target,normal);
+  if(!query)return [];
   // Only extend enabled single-request sources. No mirrors, private feeds
   // or user credentials are added. Keep episode and year suffixes intact.
   const extra=[];
@@ -913,9 +922,9 @@ function italianLookups(target, queries, checks, env) {
   }
   add('Bitsearch API', query, q=>searchBitsearch(q,target,env));
   add('Magnetz', alt, searchMagnetz);
-  add('BT4G RSS', query, q=>searchBT4G(q,target));
-  add('TheRarBg Search', alt, searchRarbgText);
-  add('SolidTorrents', query, searchSolidTorrents);
+  add('BT4G RSS', other, q=>searchBT4G(q,target));
+  add('TheRarBg Search', otherAlt, searchRarbgText);
+  add('SolidTorrents', last, searchSolidTorrents);
   return extra;
 }
 
@@ -931,8 +940,20 @@ function searchPlan(target,env){
     checks.push({query:target.imdb,source:'TorBox Search (IMDb)',run:()=>searchTorBoxByID(target,env)});
     for(const q of focused.slice(0,1))checks.push({query:q,source:'TorBox Search (query)',run:()=>searchTorBoxByQuery(q,env)});
   }
-  if(env.ENABLE_TSP_SEARCH!=='false' && env.TSP_API_KEY)
-    for(const q of focused) checks.push({query:q,source:'TSP Multi-Indexer',run:()=>searchTSP(q,env)});
+  if(env.ENABLE_TSP_SEARCH!=='false' && env.TSP_API_KEY){
+    // With no localized title the second generic TSP request tends to repeat
+    // a date/alternate already covered by other providers. Keep the primary,
+    // broadcast and localized searches intact and never grow the call count.
+    const tsp=focused.slice();
+    if(env.ENABLE_ITALIAN_EXPANSION==='true'&&target.type==='series'&&
+       target.imdb!=='tt0887984'&&tsp.length===2&&!target.italianAliases?.length&&
+       (!target.italianName||normal(target.italianName)===normal(target.aliases[0]))&&
+       !target.aliases.slice(1).some(n=>normal(n)!==normal(target.aliases[0]))){
+      const localized=italianLookupTerms(target,normal)[0];
+      if(localized&&localized.length<=110&&normal(localized)!==normal(tsp[0]))tsp[1]=localized;
+    }
+    for(const q of tsp) checks.push({query:q,source:'TSP Multi-Indexer',run:()=>searchTSP(q,env)});
+  }
   if(env.ENABLE_BITTORRENTED!=='false')
     for(const q of focused)checks.push({query:q,source:'BitTorrented',run:()=>searchBitTorrented(q,target)});
   if(env.ENABLE_RARBG_SEARCH!=='false')
@@ -1147,6 +1168,20 @@ async function getTarget(type, id, env, deadline) {
       }
     }
   }
+  // The account may have no TMDB binding. Only use localized names for
+  // known public IDs of the same kind after the catalog confirms the target.
+  if(env.ENABLE_ITALIAN_EXPANSION==='true'){
+    const local=localTitles(imdb,type);
+    if(local.length){
+      const translatedName=local.find(s=>normal(s)!==normal(meta.name));
+      if(!italianName||normal(italianName)===normal(meta.name)){
+        italianName=translatedName||italianName;
+        if(translatedName)aliases.splice(1,0,translatedName);
+      }
+      aliases.push(...local);
+      italianAliases=unique([...italianAliases,...local]).slice(0,12);
+    }
+  }
   const usable=unique(aliases.map(x=>String(x||'').trim()).filter(x=>normal(x).length>=2));
   const sharedAirDate=!!(type==='series' && airedDate && Array.isArray(meta.videos) &&
     meta.videos.some(v=>v?.released?.slice?.(0,10)===airedDate &&
@@ -1252,6 +1287,7 @@ function releaseFiles(entries,target,env) {
 
 function inspectedSummary(row,inspection) {
   const hit=inspection?.results?.get(row.hash);
+  if(hit?.indexedOnly&&row.fileIdx!==hit.fileId)return null;
   return hit&&(!hit.multi||row.fileIdx===undefined||row.fileIdx===hit.fileId)?hit.summary:null;
 }
 
@@ -1274,9 +1310,14 @@ function rankedReleases(files,knownTracks,inspection,reference){
     const seconds=fileSeconds(summary?.durationSeconds)??fileSeconds(row.durationSeconds);
     const offTime=!!(seconds&&reference&&!fitsRuntime(reference,seconds,row.title));
     const previous=picked.get(row.hash);
+    // A verified Italian track can belong to a lower resolution file in
+    // the same pack. It is not available on the other index. Never let a
+    // language preference override a timing conflict. Only use measured audio.
+    const language=summary?.audio?.includes('it')?2:summary?.audio?.includes('en')?1:0;
     if(!previous||(previous.offTime&&!offTime)||
-      (previous.offTime===offTime&&betterRelease(row,previous.row)))
-      picked.set(row.hash,{row,summary,seconds,offTime});
+      (previous.offTime===offTime&&(language>previous.language||
+        (language===previous.language&&betterRelease(row,previous.row)))))
+      picked.set(row.hash,{row,summary,seconds,offTime,language});
   }
   const ordered=[...picked.values()];
   for(const {row} of ordered)row.score=rank(row);
@@ -1343,6 +1384,11 @@ function selectReleases(files,target,env,knownTracks,inspection,reference=refere
   reserve(row=>speaks(row,'en','ENG?'),Math.ceil(cap/4),prefer('en'));
   // Keep distinct multilingual releases as a fallback without marking them ITA.
   reserve(row=>row.tags==='MULTI?',Math.floor(cap/10));
+  // Fill the remaining slots with confirmed matches before unrelated
+  // releases. The final order (including the user's EN/IT preference)
+  // remains up to AIOStreams. Preserve the existing IT and EN reserves.
+  reserve(row=>measured.get(row)?.audio?.includes('it'),cap);
+  reserve(row=>measured.get(row)?.audio?.includes('en'),cap);
   reserve(()=>true,cap);
   // Keep spare slots available to the queue for correcting provider hints.
   // checkedStreams still enforces the measured runtime on every response.
@@ -1379,6 +1425,9 @@ function audioFilename(title,summary) {
   const it=allowAudioHint(summary,'it'),en=allowAudioHint(summary,'en');
   if(it&&en)return title;
   let suffix=title.slice(start);
+  suffix=suffix.replace(/(?<![a-z0-9])(?:itaeng|engita)(?![a-z0-9])/gi,it?'ITA':en?'ENG':'')
+    .replace(/(?<![a-z0-9])(?:audio|dubbed|dub)(ita|eng|italian|italiano|english|inglese)(?![a-z0-9])/gi,'$1')
+    .replace(/(?<![a-z0-9])(ita|eng|italian|italiano|english|inglese)(?:audio|dubbed|dub)(?![a-z0-9])/gi,'$1');
   if(!it)suffix=suffix.replace(/🇮🇹|(?<![a-z0-9])it(?:a(?:lian[oai]?)?)?(?![a-z0-9])/gi,'');
   if(!en)suffix=suffix.replace(/🇬🇧|🇺🇸|(?<![a-z0-9])(?:en(?:g(?:lish)?)?|inglese)(?![a-z0-9])/gi,'');
   if(!it&&!en)suffix=suffix.replace(/(?<![a-z0-9])(?:multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'');

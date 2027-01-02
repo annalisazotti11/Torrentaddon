@@ -95,7 +95,7 @@ function extractTracks(v, moov, read, sparse=false) {
     }
     return roles;
   }
-  function lang(media) {
+  function lang(media,quickTime) {
     const mdhd = one(media,'mdhd'), elng = one(media,'elng');
     let code = 'und';
     if (mdhd) {
@@ -103,10 +103,15 @@ function extractTracks(v, moov, read, sparse=false) {
       const version = v.getUint8(mdhd.start);
       const pos = mdhd.start+(version===1 ? 32 : 20);
       if (version>1 || pos+4>mdhd.end) invalid();
-      code = packedLang(v.getUint16(pos));
+      const raw = v.getUint16(pos);
+      // QuickTime's original media handler uses Macintosh language IDs.
+      // 3 means Italian there, but is invalid as an ISO packed triplet.
+      // Never map zero to English: many files use it for an absent tag.
+      code = quickTime && raw===3 ? 'ita' : packedLang(raw);
     }
     // elng is a FullBox in ISO BMFF. QuickTime also permits a plain string.
-    const tag = text(elng, elng && elng.start<elng.end && v.getUint8(elng.start)===0 ? 4 : 0);
+    const tag = text(elng, elng && elng.start<elng.end && v.getUint8(elng.start)===0 ? 4 : 0)
+      .replace(/^([a-z]{2,3})_([a-z]{2}|\d{3})$/i, '$1-$2');
     return /^[a-z]{2,3}(?:-[a-z\d]{1,8})*$/i.test(tag) && !/^und(?:-|$)/i.test(tag) ? tag.toLowerCase() : code;
   }
   function samples(media) {
@@ -154,18 +159,21 @@ function extractTracks(v, moov, read, sparse=false) {
     const type = handler==='soun' ? 'audio' : 'subtitle';
     const entries = samples(media);
     const codec = entries[0]?.type || '';
+    if (type==='audio' && entries.some(e=>['tx3g','wvtt','stpp','c608','c708','text'].includes(e.type))) invalid();
     // Generic QuickTime text tracks are often chapter labels or metadata.
     if (handler==='text' && !['tx3g','wvtt','stpp'].includes(codec)) continue;
     const udta = one(parts,'udta');
     const metadata = udta ? children(udta) : [];
-    const handlerName = text(h,24);
+    const quickTime = fourCC(v,h.start+4)==='mhlr';
+    const pascal = quickTime && h.end-h.start>=25 && v.getUint8(h.start+24)===h.end-h.start-25;
+    const handlerName = text(h,pascal ? 25 : 24);
     const name = text(one(metadata,'name')) || handlerName;
     const roles = dashRoles(metadata);
     // tx3g display flag 0x80000000 marks *all* cues as forced. A track
     // with only some forced cues (0x40000000) can still be full subtitles.
     const forced = type==='subtitle' && (roles.has('forced-subtitle') || (entries.length>0 && entries.every(e=>
       e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000))));
-    found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled,
+    found.push({id, track:{type,language:lang(media,quickTime),name,codec,forced,default:enabled,
       ...(handlerName && handlerName!==name && {handlerName}),
       ...(roles.has('commentary') && {commentary:true}),
       ...(type==='audio' && roles.has('description') && {visualImpaired:true})}});

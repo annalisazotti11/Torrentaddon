@@ -14,9 +14,9 @@ export const background=env=>Boolean(tracksEnabled(env)&&env.TRACK_CACHE&&env.TR
 export function candidate({hash,fileIdx,sources}){
   return {hash,...(fileIdx!==undefined?{fileIdx}:{}),public:[...sources].some(s=>publicSources.has(s))};
 }
-// v2 could store a commentary or audio description as a main dub for 30 days.
+// v3 can miss regional language tags or retain an obsolete audio role for 30 days.
 // Recheck on demand without touching the old keys or any unrelated KV data.
-const trackSchema=3;
+const trackSchema=4;
 const fields=['audio','subtitles','forced','commentary'];
 const validCodes=a=>Array.isArray(a)&&a.length<=128&&a.every(c=>typeof c==='string'&&/^[a-z]{2,3}$/.test(c));
 function validSummary(s) {

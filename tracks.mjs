@@ -7,7 +7,7 @@ import {locateMoov,parseMp4Tracks,parseMp4Sparse} from './mp4.mjs';
 const api='https://api.torbox.app/v1/api/torrents/';
 const cdn=/^(?:[a-z0-9-]+\.)+(?:tb-cdn\.(?:cx|io|pw|sh|st|to|earth)|torbox\.app)$/i;
 const isId=n=>Number.isSafeInteger(n)&&n>=0;
-const video=/\.(?:mkv|webm|mp4|m4v)$/i;
+const video=/\.(?:mkv|webm|mp4|m4v|mov)$/i;
 const baseName=f=>String(f?.short_name||f?.name||'').split(/[\\/]/).at(-1);
 const videoFile=f=>video.test(baseName(f)) && !/(?:^|[\W_])(?:sample|trailer|extras?|preview|bonus|featurette)(?:[\W_]|$)/i.test(f.name||baseName(f));
 const langCodes={
@@ -20,10 +20,10 @@ const langCodes={
   ces:'cs',cze:'cs',cs:'cs',hun:'hu',hu:'hu',rum:'ro',ron:'ro',ro:'ro'
 };
 const flags={it:'🇮🇹',en:'🇬🇧',de:'🇩🇪',fr:'🇫🇷',es:'🇪🇸',pt:'🇵🇹',ja:'🇯🇵',ko:'🇰🇷',zh:'🇨🇳',ru:'🇷🇺',uk:'🇺🇦',ar:'🇸🇦',hi:'🇮🇳',pl:'🇵🇱',nl:'🇳🇱',tr:'🇹🇷',sv:'🇸🇪',da:'🇩🇰',no:'🇳🇴',fi:'🇫🇮',el:'🇬🇷',cs:'🇨🇿',hu:'🇭🇺',ro:'🇷🇴'};
-const commentaryTitle=/\b(?:commentary|commentaries|comment[oi]|commentaire[s]?|kommentar)\b/i;
-const descriptiveTitle=/\b(?:audio ?(?:descriptions?|described|descriptive|descrizion[ei]|descritt[oa]|descrittiv[oa])|described (?:audio|video)|descriptive audio|visually impaired|non vedenti|ipovedenti|DVS)\b/i;
+const commentaryTitle=/\b(?:commentary|commentaries|comment[oi]|commentaire[s]?|kommentar|audio ?comment(?:s|[oi]|ary)|comentarios?)\b/i;
+const descriptiveTitle=/\b(?:audio ?(?:descriptions?|described|descriptive|descrizion[ei]|descritt[oa]|descrittiv[oa])|descrizione audio|described (?:audio|video)|descriptive audio|visually impaired|non vedenti|ipovedenti|DVS)\b/i;
 // In Italian, a lower-case "ad" amid ordinary words is also a preposition.
-const descriptionAbbreviation=/\bAD\b|\bad[)\]]?$/;
+const descriptionAbbreviation=/\bAD\b|\bad[)\]]?$|[(\[]ad[)\]]/;
 const partialTitle=/\b(?:forced|forzat[ioae]|signs?\s*(?:&|and|\+|\/)\s*songs?|(?:signs?|songs?|cartelli) only|solo (?:cartelli|scritte|canzoni)|(?:cartelli|scritte) (?:e|&) canzoni)\b/i;
 export function languageSummary(tracks,duration=tracks?.durationSeconds) {
   if (!Array.isArray(tracks)) return null;
@@ -158,11 +158,13 @@ export function selectFile(torrent,entry,match) {
     String(torrent.hash).toLowerCase()!==entry.hash.toLowerCase())return null;
   const videos=torrent.files.filter(f=>f&&isId(f.id)&&isId(f.size)&&f.size&&videoFile(f));
   const exact=videos.filter(f=>match(baseName(f)));
-  // Never apply one episode's tracks to an ambiguous pack, sample, or sibling.
-  if(exact.length!==1)return null;
-  const file=exact[0];
-  if(videos.length>1&&entry.fileIdx!==undefined&&entry.fileIdx!==file.id)return null;
-  return {id:torrent.id,file,multi:videos.length>1};
+  // Two versions of an episode can share the same title. Only an explicit,
+  // unique file index can disambiguate them. Never fall back to another file.
+  const selected=entry.fileIdx===undefined?exact:exact.filter(f=>f.id===entry.fileIdx);
+  if(selected.length!==1)return null;
+  const file=selected[0];
+  if(torrent.files.some(f=>f!==file&&f?.id===file.id))return null;
+  return {id:torrent.id,file,multi:videos.length>1,...(exact.length>1&&{indexedOnly:true})};
 }
 
 // Use the same episode grammar on the indexed release and on the actual file.
@@ -261,14 +263,21 @@ export function beginInspection(env,deadline,saved) {
     if(started.has(hash)||!/^[a-f0-9]{40}$/.test(hash))return;
     const previous=saved?.get(hash);
     if(previous?.origin==='file'&&previous.fileIdx===row.fileIdx&&previous.until>Date.now())return;
-    if(!ready){if(pending.size<4096)pending.set(hash,row);return;}
+    if(!ready){
+      // An unindexed report or a mismatched sibling cannot erase an exact
+      // match while the library list is still loading.
+      const id=hash+':'+(row.fileIdx??'');
+      if(pending.size<4096&&(!pending.has(id)||!match(pending.get(id).title)))pending.set(id,row);
+      return;
+    }
     const t=ready.get(hash);
     if(!t||!match(row.title))return;
     const item=selectFile(t,row,match);
     if(!item){if(state==='ready')state='unavailable-file';return;}
     const cacheId=[hash,item.file.id,item.file.size].join(':');
     const cached=memo.get(cacheId);
-    const save=summary=>results.set(hash,{summary,fileId:item.file.id,multi:item.multi});
+    const save=summary=>results.set(hash,{summary,fileId:item.file.id,multi:item.multi,
+      ...(item.indexedOnly&&{indexedOnly:true})});
     if(cached?.until>Date.now()){
       started.add(hash);save(cached.value);return;
     }
