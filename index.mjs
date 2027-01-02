@@ -6,13 +6,14 @@ import {runtimeMinutes,fileSeconds,previewName,referenceFor,checkedStreams,fitsR
 import {episodeRuntime} from './episode-runtime.mjs';
 import {attachCaptions,processCaptions,serveSrt,subtitleRoute} from './captions.mjs';
 import {searchCauldronIT,langTags,italianLookupTerms} from './italian.mjs';
+import {indexedEpisodes} from './indexed-episodes.mjs';
 import {localTitles} from './italian-titles.mjs';
 import {discovery} from './discovery.mjs';
 import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels,episodeCodes} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.12.0',
+  id: 'org.deepsearch.personale', version: '1.13.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -225,11 +226,18 @@ async function getJSON(url, opts={}) {
 }
 
 function safeQuery(q) { return q.length>110 ? q.slice(0,110) : q; }
-async function searchKnaben(q) {
+// Inspect only explicit per-file indices. A rejected or ambiguous table does
+// not change the usual single-release path or inherit a folder's audio.
+function withIndexedEpisodes(row,raw,target) {
+  if(!row)return [];
+  const found=indexedEpisodes(row,raw?.files,target,verifyRelease);
+  return found.length?found:[row];
+}
+async function searchKnaben(q,target) {
   const u=new URL('https://api.knaben.org/v2/search');
   u.searchParams.set('q',safeQuery(q)); u.searchParams.set('s','60'); u.searchParams.set('o','seeders');
   const data=await getJSON(u.toString());
-  return unpack(data).map(x=>fromResult(x,'Knaben')).filter(Boolean);
+  return unpack(data).flatMap((x,i)=>withIndexedEpisodes(fromResult(x,'Knaben'),i<160?x:null,target));
 }
 async function searchBitsearch(q, target, env) {
   const u=new URL('https://bitsearch.eu/api/v1/search');
@@ -237,7 +245,7 @@ async function searchBitsearch(q, target, env) {
   u.searchParams.set('category',target.type==='series'?'3':'2');
   const headers={}; if(env.BITSEARCH_API_KEY) headers['x-api-key']=env.BITSEARCH_API_KEY;
   const data=await getJSON(u.toString(),{headers});
-  return unpack(data).map(x=>fromResult(x,'Bitsearch')).filter(Boolean);
+  return unpack(data).flatMap((x,i)=>withIndexedEpisodes(fromResult(x,'Bitsearch'),i<160?x:null,target));
 }
 
 /** Additional provider adapters: each one uses an independently documented API. */
@@ -628,10 +636,10 @@ async function searchBitTorrented(q,target){
  * eligibility and an API key. Never expose bearer tokens in diagnostic logs or URLs.
  * Does NOT add torrents to a TorBox account; read-only search requests only.
  */
-export function parseTorBoxSearchJSON(payload){
+export function parseTorBoxSearchJSON(payload,target){
   const data=payload?.data;
   const rows=Array.isArray(data?.torrents)?data.torrents:Array.isArray(data)?data:[];
-  return rows.slice(0,160).map(x=>fromResult({
+  return rows.slice(0,160).flatMap(x=>withIndexedEpisodes(fromResult({
     title:x.raw_title||x.name||x.title,
     fileIdx:x.fileIdx??x.file_idx,
     hash:x.hash||x.info_hash||x.infoHash,
@@ -639,7 +647,7 @@ export function parseTorBoxSearchJSON(payload){
     size_bytes:x.size,seeders:x.last_known_seeders??x.seeders,
     imdb_id:x.imdb_id??x.imdbId,durationSeconds:x.duration_seconds??x.durationSeconds,
     published:x.created_at||x.added
-  },'TorBox Search')).filter(Boolean);
+  },'TorBox Search'),x,target));
 }
 async function searchTorBoxByID(target,env){
   const key=String(env.TORBOX_SEARCH_API_KEY||'').trim();
@@ -651,7 +659,7 @@ async function searchTorBoxByID(target,env){
     u.searchParams.set('season',String(target.season));
     u.searchParams.set('episode',String(target.episode));
   }
-  return parseTorBoxSearchJSON(await getJSON(u.toString(),{headers:{Authorization:`Bearer ${key}`},timeoutMs:8500}));
+  return parseTorBoxSearchJSON(await getJSON(u.toString(),{headers:{Authorization:`Bearer ${key}`},timeoutMs:8500}),target);
 }
 async function searchTorBoxByQuery(q,env){
   const key=String(env.TORBOX_SEARCH_API_KEY||'').trim();
@@ -659,29 +667,29 @@ async function searchTorBoxByQuery(q,env){
   const u=new URL(`https://search-api.torbox.app/torrents/search/${encodeURIComponent(safeQuery(q))}`);
   u.searchParams.set('metadata','true');u.searchParams.set('check_cache','false');
   u.searchParams.set('check_owned','false');
-  return parseTorBoxSearchJSON(await getJSON(u.toString(),{headers:{Authorization:`Bearer ${key}`},timeoutMs:8500}));
+  return parseTorBoxSearchJSON(await getJSON(u.toString(),{headers:{Authorization:`Bearer ${key}`},timeoutMs:8500}),target);
 }
 
 /** TSP public multiple-index aggregator, optionally enabled with its free API key.
  * Each result must include a real 40-character infohash or a parseable magnet.
  */
-export function parseTSPJSON(payload){
+export function parseTSPJSON(payload,target){
   const rows=Array.isArray(payload?.torrents)?payload.torrents:[];
-  return rows.slice(0,160).map(x=>fromResult({
+  return rows.slice(0,160).flatMap(x=>withIndexedEpisodes(fromResult({
     title:x.name||x.title,hash:x.infoHash||x.info_hash||x.hash,
     fileIdx:x.fileIdx??x.file_idx,
     magnet:x.magnet||x.magnet_uri,seeders:x.seeders??x.seeds,
     size_bytes:x.size_bytes||x.sizeBytes||x.size,
     imdb_id:x.imdb_id??x.imdbId,durationSeconds:x.duration_seconds??x.durationSeconds,
     published:x.published||x.date
-  },'TSP Multi-Indexer')).filter(Boolean);
+  },'TSP Multi-Indexer'),x,target));
 }
-async function searchTSP(q,env){
+async function searchTSP(q,env,target){
   const key=String(env.TSP_API_KEY||'').trim();
   if(!key)return [];
   const u=new URL('https://api.tspsearch.dev/api/v1/search');
   u.searchParams.set('q',safeQuery(q));u.searchParams.set('limit','70');
-  return parseTSPJSON(await getJSON(u.toString(),{headers:{'X-Api-Key':key},timeoutMs:8000}));
+  return parseTSPJSON(await getJSON(u.toString(),{headers:{'X-Api-Key':key},timeoutMs:8000}),target);
 }
 
 /** The RarBg documented free text-search API, unlike the IMDb title API which
@@ -936,6 +944,26 @@ function searchPlan(target,env){
   // Four complementary torrent indexes; TorBox/TSP remain dormant without keys.
   // Search at most one or two query variants per provider to avoid 429 errors.
   const focused=selectBroadQueries(target,queries,2);
+  // Alternate a redundant generic second lookup across indexes. Preserve
+  // the primary search, real translations, dates for broadcasts and budgets.
+  function regional(pair,hint) {
+    if(env.ENABLE_ITALIAN_EXPANSION!=='true'||pair.length<2||target.imdb==='tt0887984'||
+       (target.italianName&&normal(target.italianName)!==normal(target.aliases[0]))||
+       target.italianAliases?.some(n=>normal(n)!==normal(target.aliases[0]))||
+       (target.type==='movie'&&!target.year))return pair;
+    const series=target.type==='series';
+    const pad=n=>String(n).padStart(2,'0');
+    const code=series?'S'+pad(target.season)+'E'+pad(target.episode):target.year;
+    const main=target.aliases[0];
+    const compact=main.replace(/\s*&\s*/g,' ').replace(/[:.]+/g,' ').replace(/\s+/g,' ').trim();
+    if(!compact||/[\p{Cc}\p{Cf}]|:\/\/|magnet:\?/iu.test(main))return pair;
+    // Keep distinct alternate titles. Punctuation variants are retained on
+    // other sources and by the local matcher, including bilingual releases.
+    if(target.aliases.slice(1).some(n=>normal(n)!==normal(main)&&!titleVariants(main,target.type,target.year).includes(n)))return pair;
+    const localized=compact+' '+code+' '+hint;
+    if(localized.length>110||pair.some(x=>normal(x)===normal(localized)))return pair;
+    return [pair[0],localized,...pair.slice(2)];
+  }
   if(env.ENABLE_TORBOX_SEARCH!=='false' && env.TORBOX_SEARCH_API_KEY){
     checks.push({query:target.imdb,source:'TorBox Search (IMDb)',run:()=>searchTorBoxByID(target,env)});
     for(const q of focused.slice(0,1))checks.push({query:q,source:'TorBox Search (query)',run:()=>searchTorBoxByQuery(q,env)});
@@ -952,10 +980,10 @@ function searchPlan(target,env){
       const localized=italianLookupTerms(target,normal)[0];
       if(localized&&localized.length<=110&&normal(localized)!==normal(tsp[0]))tsp[1]=localized;
     }
-    for(const q of tsp) checks.push({query:q,source:'TSP Multi-Indexer',run:()=>searchTSP(q,env)});
+    for(const q of tsp) checks.push({query:q,source:'TSP Multi-Indexer',run:()=>searchTSP(q,env,target)});
   }
   if(env.ENABLE_BITTORRENTED!=='false')
-    for(const q of focused)checks.push({query:q,source:'BitTorrented',run:()=>searchBitTorrented(q,target)});
+    for(const q of regional(focused,'ITALIAN'))checks.push({query:q,source:'BitTorrented',run:()=>searchBitTorrented(q,target)});
   if(env.ENABLE_RARBG_SEARCH!=='false')
     for(const q of focused.slice(0,1))checks.push({query:q,source:'TheRarBg Search',run:()=>searchRarbgText(q)});
   // v1.0: more independent sources; one focused request each.
@@ -973,7 +1001,15 @@ function searchPlan(target,env){
     checks.push({query:target.imdb,source:'EZTV Alternate',run:()=>searchEZTVAlternate(target)});
   if(target.type==='movie' && env.ENABLE_YTS_OFFICIAL==='true')
     checks.push({query:target.imdb,source:'YTS Official',run:()=>searchYTSOfficial(target)});
-  if(env.ENABLE_KNABEN!=='false') for(const q of queries) checks.push({query:q,source:'Knaben',run:()=>searchKnaben(q)});
+  const knaben=queries.slice();
+  if(env.ENABLE_ITALIAN_EXPANSION==='true'&&target.type==='series'&&target.imdb!=='tt0887984'&&
+      target.season>0&&knaben.length>=6){
+    const pack=(target.italianName||target.aliases[0]).replace(/\s*&\s*/g,' ')+' S'+String(target.season).padStart(2,'0')+' ITA';
+    // Keep the first five slots, including the exact episode and its date.
+    if(pack.length<=110&&(!target.italianName||normal(target.italianName)===normal(target.aliases[0]))&&!knaben.includes(pack))
+      knaben[knaben.length-1]=pack;
+  }
+  if(env.ENABLE_KNABEN!=='false') for(const q of knaben) checks.push({query:q,source:'Knaben',run:()=>searchKnaben(q,target)});
   if(env.ENABLE_BITSEARCH==='true') for(const q of selectBroadQueries(target,queries,1)) checks.push({query:q,source:'Bitsearch API',run:()=>searchBitsearch(q,target,env)});
   if(target.type==='series' && env.ENABLE_EZTV!=='false') checks.push({query:target.imdb,source:'EZTV',run:()=>searchEZTV(target)});
   if(target.type==='movie' && env.ENABLE_YTS!=='false') checks.push({query:target.imdb,source:'YTS',run:()=>searchYTS(target)});
@@ -981,9 +1017,9 @@ function searchPlan(target,env){
   if(env.ENABLE_TORLOCK!=='false') checks.push({query:target.aliases[0],source:'Torlock',run:()=>searchTorlock(target)});
   // Query new generic indexes with at most two focused searches each, to avoid 429/rate limits.
   const broad=selectBroadQueries(target,queries,Math.max(1,Math.min(4,Number(env.EXTRA_SOURCE_QUERIES||3))));
-  if(env.ENABLE_APIBAY!=='false') for(const q of broad)
+  if(env.ENABLE_APIBAY!=='false') for(const q of regional(broad,'ITA'))
     checks.push({query:q,source:'APIBay',run:()=>searchAPIBay(q)});
-  if(env.ENABLE_TORRENTSCSV!=='false') for(const q of broad)
+  if(env.ENABLE_TORRENTSCSV!=='false') for(const q of regional(broad,'ITALIAN'))
     checks.push({query:q,source:'Torrents-CSV',run:()=>searchTorrentsCSV(q)});
   if(env.ENABLE_TORRENTPROJECT!=='false') for(const q of broad.slice(0,1))
     checks.push({query:q,source:'TorrentProject',run:()=>searchTorrentProject(q)});
@@ -1389,6 +1425,12 @@ function selectReleases(files,target,env,knownTracks,inspection,reference=refere
   // remains up to AIOStreams. Preserve the existing IT and EN reserves.
   reserve(row=>measured.get(row)?.audio?.includes('it'),cap);
   reserve(row=>measured.get(row)?.audio?.includes('en'),cap);
+  // Fill available places with further Italian leads after preserving the
+  // English and multilingual reserves. Keep subtitle-only results separate.
+  if(env.ENABLE_ITALIAN_EXPANSION==='true'){
+    reserve(ita,cap);
+    reserve(row=>measured.get(row)?.subtitles?.includes('it'),cap);
+  }
   reserve(()=>true,cap);
   // Keep spare slots available to the queue for correcting provider hints.
   // checkedStreams still enforces the measured runtime on every response.

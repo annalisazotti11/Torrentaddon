@@ -5,10 +5,18 @@
 Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Accetta gli ID IMDb di film e serie TV, recupera metadati tramite Cinemeta, interroga gli indici abilitati sul Worker, filtra per titolo e anno/episodio, elimina duplicati tramite `infoHash` e restituisce stream torrent nel formato Stremio. AiOStreams esegue **Service Wrapping con TorBox** (per la sola ricerca di base non occorre la chiave TorBox).
 
 - Italiano/inglese/altre lingue: interrogazione del titolo canonico e, se si inserisce `TMDB_API_KEY`, anche titoli alternativi (fra cui IT, EN e altri). Le lingue nel nome del file NON garantiscono che la traccia audio esista.
-- Serie TV: solo risultati che indicano chiaramente l'episodio esatto (SxxEyy o NxEE). I season pack vengono scartati per evitare di selezionare il file errato.
+- Serie TV: solo risultati che indicano chiaramente l'episodio esatto (SxxEyy o NxEE). Le raccolte senza un indice verificabile per la singola puntata vengono scartate.
 - Film: anno di uscita obbligatorio per limitare i falsi positivi, configurabile con `REQUIRE_YEAR`.
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
+
+## Ricerca per file e per lingua dalla 1.13
+
+Quando un indice restituisce la tabella dei file di una stagione, DeepSearch controlla anche le singole puntate. Usa solo indici espliciti del torrent, nomi completi e dimensioni del file. Il titolo della serie, la stagione e la puntata devono coincidere. I secondi del file prevalgono e non vengono copiati dalla cartella. Un ID del gestore, la posizione nella lista o il solo nome del pacchetto non bastano. La verifica del singolo file è disponibile nei percorsi Knaben, Bitsearch, TorBox Search e TSP se i dati sono presenti.
+
+Per i titoli internazionali la seconda ricerca in alcuni indici usa forme senza punteggiatura con ITA o ITALIAN. Quando ci sono almeno sei ricerche Knaben di una serie senza un titolo italiano diverso, l’ultima può cercare la stagione italiana. Le prime cinque rimangono invariate. I pacchetti privi di dati sul singolo file non diventano fonti riproducibili. Restano invariati i limiti di richieste per servizio.
+
+Con l’espansione italiana attiva, dopo le quote protette e le tracce confermate, i posti rimanenti possono andare alle altre indicazioni di audio IT e poi ai sottotitoli italiani completi. La sigla nel nome resta un indizio. Il numero di fonti mostrate dipende anche dai filtri del lettore e degli altri add-on.
 
 ## Recupero delle tracce italiane dalla 1.12
 
@@ -107,7 +115,7 @@ Quando la verifica riesce, `behaviorHints.deepSearchTracks` contiene quattro ele
 1. Usa [Cloudflare Workers & Pages](https://dash.cloudflare.com/) sul piano **Free** (non selezionare Workers Paid).
 2. **Via browser, senza PC acceso né terminale:** crea un repository **privato** su GitHub; carica i file estratti dallo ZIP mantenendo i moduli `.mjs` accanto a `wrangler.toml`. Da Cloudflare: **Workers & Pages → Create application → GitHub**, collega il repository e avvia il deployment. La [documentazione di Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) conferma il deployment automatico da GitHub.
 3. In Cloudflare, nella pagina del Worker, apri **Settings → Variables and Secrets** e aggiungi `DEEPSEARCH_TOKEN` come **Secret**: usa un valore casuale di almeno 24 caratteri. Se necessario, avvia un nuovo deployment. Non inserirlo mai in codice pubblico.
-4. Prendi il sottodominio `workers.dev` effettivamente assegnato da Cloudflare. Il tuo manifest avrà forma `https://NOME.UTENTE.workers.dev/VALORE_DI_ADDON_TOKEN/manifest.json`; sostituisci i segnaposto, senza condividere l'URL completo.
+4. Prendi il sottodominio `workers.dev` effettivamente assegnato da Cloudflare. Il tuo manifest avrà forma `https://NOME.UTENTE.workers.dev/{TOKEN}/manifest.json`; sostituisci i segnaposto, senza condividere l'URL completo.
 5. In AiOStreams v2: **Addons → Installed → Add by URL**, incolla il manifest. Abilita **Service Wrapping** per questo addon e TorBox fra i servizi. Il Worker restituisce torrent `infoHash` e AiOStreams li converte nei collegamenti TorBox.
 6. Configura **Groups** in AiOStreams per usare DeepSearch come fallback quando le fonti principali restituiscono pochi stream validi. Salva, poi prova su Nuvio/Stremio. **Non toccare i cataloghi AIOMetadata.**
 
