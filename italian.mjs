@@ -8,8 +8,8 @@ const italian = /^(?:it|ita|italian|italiano)$/;
 const english = /^(?:en|eng|english|inglese)$/;
 const language = w => italian.test(w) || english.test(w)
   || /^(?:deu|ger|fra|fre|spa|esp|rus|por|jpn|jap|chi|zho|kor|pol|nl|fr|de|es|ja|pt)$/.test(w);
-const subtitle = /^(?:sub.*|sottotitol.*|captions?|cc|sdh|forced|forzat[ioae]|(?:hard|soft|multi)subs?\w*|vos?ita)$/;
-const commentary = /^(?:commentary|commentaries|comment[oi]|commentaires?|kommentar)$/;
+const subtitle = /^(?:sub.*|sottotitol.*|forced|forzat[ioae]|(?:hard|soft|multi)subs?\w*|vos?ita)$/;
+const secondary = /^(?:commentary|commentaires?|kommentar|audiodescription|captions?|didascali[ae]|cc|sdh|srt|(?:web)?vtt|pgs|ass|ssa|vobsub)$/;
 const audio = /^(?:audio|dub|dubbed|doppiat[oa]|doppiaggio)$/;
 const negative = /^(?:no|non|senza|not|esclus[oa]|without)$/;
 const pack = /(?:📦|\b(?:packs?|box[ .-]*set|complete\w*|complet[aoie]|collection|collezione|cofanetto|stagioni|seasons|saga|duolog\w*|trilog\w*|quadrilog\w*|anthology|raccolta|multi[ .-]*episode)\b)/i;
@@ -32,34 +32,42 @@ function mediaId(target) {
 // language codes so that "ENG SUB ITA FRA" and "ENG ITA SUBS" do not create an
 // Italian audio hint. No filename hint is treated as a measured track.
 export function langTags(suffix) {
-  const words = suffix.split(' ');
+  // Keep the "audio" in these labels from opening a new list of dubs.
+  const words = suffix
+    .replace(/\b(?:audio ?(?:descriptions?|descrizion[ei])|descrizione audio|described audio)\b/g,'audiodescription')
+    .replace(/\b(?:(?:directors? (?:s )?)?(?:audio )?commentar(?:y|ies)|(?:audio )?comment[oi](?: audio)?(?: del regista)?)\b/g,'commentary')
+    .replace(/\b(?:closed ?caption(?:s|ing)?|sottotitoli per (?:i )?non udenti)\b/g,'cc')
+    .split(' ');
   let blocked = false, explicit = false, it = false, en = false, multi = false;
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
-    if (subtitle.test(word) || commentary.test(word) || negative.test(word)) {
+    if (subtitle.test(word) || secondary.test(word) || negative.test(word)) {
       blocked = true;
       explicit = false;
     } else if (audio.test(word)) {
-      blocked = negative.test(words[i-1]) || commentary.test(words[i-1]);
+      blocked = negative.test(words[i-1]) || secondary.test(words[i-1]);
       explicit = !blocked;
     } else if (!blocked && /^(?:multi(?:audio|\d{1,2})?|dual(?:audio)?)$/.test(word)) {
-      if (!subtitle.test(words[i+1])) multi = true;
+      if (!subtitle.test(words[i+1]) && !secondary.test(words[i+1])) multi = true;
     } else if (!blocked && language(word)) {
       const start = i;
       while (language(words[i+1]) || (/^(and|e)$/.test(words[i+1]) && language(words[i+2]))) {
         i += language(words[i+1]) ? 1 : 2;
       }
       const next = words[i+1];
-      if (commentary.test(next) || (audio.test(next) && commentary.test(words[i+2]))) continue;
+      const introducesList = language(words[i+2]) || /^(?:in|italiani|inglesi)$/.test(words[i+2]);
+      // "ENG ITA SRT" labels just the Italian track. "ENG SRT ITA" puts
+      // its language after the role instead. Generic SUBS can label a list.
+      const end = secondary.test(next) && !introducesList ? i - 1 : i;
       // In "ITA SUB ENG" the marker introduces a separate subtitle list.
       // In "Italian subtitles" the marker describes the preceding language.
-      if (subtitle.test(next) && !language(words[i+2]) && !/^(?:in|italiani|inglesi)$/.test(words[i+2])
+      if (subtitle.test(next) && !introducesList
           && !(explicit && audio.test(words[start-1]) && !language(words[start-2]))
           && !/^(?:sub(?:s|bed)?|(?:hard|soft)sub)(?:ita|eng)$/.test(next)) continue;
       if (negative.test(next) && /^(?:disponibile|available|presente)$/.test(words[i+2])) continue;
       // Short "it" and "en" are common words. Require an audio label or a list.
       if (start === i && word.length === 2 && !explicit && !audio.test(next)) continue;
-      for (let n = start; n <= i; n++) {
+      for (let n = start; n <= end; n++) {
         it ||= italian.test(words[n]);
         en ||= english.test(words[n]);
       }

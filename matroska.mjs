@@ -72,6 +72,7 @@ export function parseMatroskaTracks(bytes) {
   function track(entry) {
     const seen = new Set();
     let type, codec, iso, ietf, name = '', enabled = true, forced = false, isDefault = true;
+    let commentary = false, visualImpaired = false;
     children(entry, field => {
       switch (field.id) {
         case 0x83: type = integer(field); break;
@@ -79,6 +80,9 @@ export function parseMatroskaTracks(bytes) {
         case 0xb9: enabled = flag(field); break;
         case 0x88: isDefault = flag(field); break;
         case 0x55aa: forced = flag(field); break;
+        // RFC 9559 §5.1.4.1.8 and §5.1.4.1.11. 0x55AB is hearing support.
+        case 0x55ac: visualImpaired = flag(field); break;
+        case 0x55af: commentary = flag(field); break;
         case 0x536e: name = string(field, 1024); break;
         case 0x22b59c: iso = string(field); break;
         case 0x22b59d: ietf = string(field); break;
@@ -92,7 +96,8 @@ export function parseMatroskaTracks(bytes) {
     const language = ietf ?? iso ?? 'und';
     check(/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/.test(language));
     return { type: type === 2 ? 'audio' : 'subtitle', language, name, codec,
-      forced, default: isDefault };
+      forced, default: isDefault, ...(commentary && {commentary}),
+      ...(type === 2 && visualImpaired && {visualImpaired}) };
   }
   function duration(info) {
     let scale, ticks;

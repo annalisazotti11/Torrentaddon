@@ -20,6 +20,39 @@ test('deduplicate but preserve provenance and known file index zero',()=>{
  assert.equal(rest.length,0);assert.deepEqual([...v.sources],['A','B']);
  assert.equal(v.seeders,7);assert.equal(v.size,555);assert.equal(v.fileIdx,0);
 });
+test('a generic 4K label cannot replace the selected file or fill its missing metadata',()=>{
+ const selected=row(16,'720p ENG',{fileIdx:0});
+ const generic=row(16,'2160p REMUX ITA',{source:'B',seeders:72,size:8e9,durationSeconds:120});
+ for(const hits of [[selected,generic,generic],[generic,selected,selected]]){
+   const [v,...rest]=aggregate(hits,movie);
+   assert.equal(rest.length,0);
+   assert.deepEqual([...v.sources].sort(),['A','B']);
+   assert.equal(v.seeders,72);
+   assert.deepEqual([v.fileIdx,v.title,v.tags,v.source],[0,selected.title,'ENG?','A']);
+   assert.equal(v.size,undefined);
+   assert.equal(v.durationSeconds,undefined);
+ }
+});
+test('invalid file indices cannot claim precedence over a valid torrent',()=>{
+ const good=row(18,'720p ITA');
+ const invalid=[-1,0.5,Number.MAX_SAFE_INTEGER+1].map(fileIdx=>row(18,'2160p REMUX ENG',{fileIdx,source:'B'}));
+ const [v]=aggregate([...invalid,good],movie);
+ assert.equal(v.title,good.title);
+ assert.deepEqual([...v.sources],['A']);
+});
+test('only reports of the same selected file can supply a missing size and duration',()=>{
+ const best=row(17,'2160p REMUX ITA',{fileIdx:2});
+ const other=row(17,'1080p ENG',{fileIdx:0,source:'B',size:2e9,durationSeconds:120});
+ const same=row(17,'720p',{fileIdx:2,source:'C',size:6e9,durationSeconds:6000});
+ for(const hits of [[best,other],[other,best],[same,other,best],[best,other,same]]){
+   const [v,...rest]=aggregate(hits,movie);
+   assert.equal(rest.length,0);
+   assert.deepEqual([v.fileIdx,v.title,v.tags,v.source],[2,best.title,'ITA?','A']);
+   assert.deepEqual([...v.sources].sort(),hits.map(h=>h.source).sort());
+   assert.equal(v.size,hits.includes(same)?same.size:undefined);
+   assert.equal(v.durationSeconds,hits.includes(same)?same.durationSeconds:undefined);
+ }
+});
 test('compact Italian, high resolution Italian and English survive truncation',()=>{
  const data=Array.from({length:50},(_,i)=>row(i,'2160p REMUX FRA'));
  const picked=aggregate([...data,row(55,'1080p ITA',{size:2e9}),row(56,'2160p REMUX ENG'),row(57,'2160p ITA',{size:44e9})],movie,{RESULT_LIMIT:10});
@@ -228,6 +261,33 @@ function foreground(t,hits,results,conflicts=new Set()){
 }
 const inspected=(audio,seconds,extra={})=>({fileId:0,multi:false,...extra,
  summary:{audio,subtitles:['it'],forced:[],commentary:[],durationSeconds:seconds}});
+
+test('a duplicate cannot restore a trailer or hide a full-length selected file',async t=>{
+ const clip=row(2520,'720p ENG',{fileIdx:0,durationSeconds:120});
+ const full=row(2521,'1080p ITA',{fileIdx:3,durationSeconds:6000});
+ const hits=[clip,row(2520,'2160p REMUX ITA'),full,row(2521,'2160p REMUX ENG',{durationSeconds:120})];
+ const {run}=foreground(t,hits,new Map());
+ for(let i=0;i<2;i++){
+   const streams=await run(10);
+   assert.deepEqual(streams.map(s=>[s.infoHash,s.fileIdx,s.behaviorHints.duration,s.behaviorHints.filename]),
+     [[full.hash,3,6000,full.title]]);
+   hits.reverse();
+ }
+});
+
+test('an unindexed duplicate cannot reintroduce a feature as a 47-minute pilot',async t=>{
+ const target={type:'series',aliases:['Example'],season:1,episode:1,runtimeMinutes:47};
+ const feature=row(2522,'',{title:'Example S01E01 720p ENG',fileIdx:0,durationSeconds:152*60});
+ const generic=row(2522,'',{title:'Example S01E01 2160p REMUX ITA'});
+ const pilot=row(2523,'',{title:'Example S01E01 1080p ITA',fileIdx:1,durationSeconds:47*60});
+ const hits=[feature,generic,pilot];
+ t.mock.method(globalThis,'fetch',async()=>Response.json({hits}));
+ for(let i=0;i<2;i++){
+   const streams=await search(target,{...isolated,MAX_QUERIES:'1',ENABLE_KNABEN:'true'});
+   assert.deepEqual(streams.map(s=>s.infoHash),[pilot.hash]);
+   hits.reverse();
+ }
+});
 
 test('a newly inspected Italian dub survives 160 higher-ranked matches without extra lookups or queue fields',async t=>{
  const others=Array.from({length:160},(_,i)=>row(2000+i,'2160p REMUX ENG'));

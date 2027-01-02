@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {locateMoov,parseMp4Tracks,parseMp4Sparse} from './mp4.mjs';
+import {languageSummary} from './tracks.mjs';
 
 const u32 = n => {const b=Buffer.alloc(4); b.writeUInt32BE(n); return b;};
 const join = (...parts) => Buffer.concat(parts.map(p=>typeof p==='string' ? Buffer.from(p) : p));
@@ -46,6 +47,46 @@ test('MP4 distinguishes audio, captions and disabled alternative tracks',()=>{
     {type:'audio',language:'eng',name:'',codec:'mp4a',forced:false,default:false},
     {type:'subtitle',language:'ita',name:'',codec:'tx3g',forced:false,default:true}
   ]);
+});
+
+const tagged=(trak,...tags)=>box('trak',trak.subarray(8),box('udta',...tags));
+const kind=(role,scheme='urn:mpeg:dash:role:2011')=>box('kind',u32(0),scheme,'\0',role,'\0');
+test('MP4 reads DASH roles per track in both complete and sparse metadata',async()=>{
+  const bytes=file(
+    tagged(track('soun','eng',{enabled:false}),kind('dub')),
+    tagged(track('soun','ita',{id:2}),kind('alternate'),kind('description')),
+    tagged(track('soun','ita',{id:3}),kind('commentary')),
+    tagged(track('subt','ita',{id:4,codec:'wvtt'}),kind('forced-subtitle')),
+    tagged(track('sbtl','eng',{id:5,codec:'tx3g'}),kind('commentary')),
+    tagged(track('sbtl','fra',{id:6,codec:'tx3g'}),kind('caption')));
+  const normal=parseMp4Tracks(bytes);
+  assert.deepEqual(languageSummary(normal),{
+    audio:['en'],subtitles:['fr'],forced:['it'],commentary:['it'],descriptive:['it']
+  });
+  const sparse=await parseMp4Sparse(bytes.subarray(0,200),bytes.length,async(p,n)=>bytes.subarray(p,p+n));
+  assert.deepEqual(sparse,normal);
+});
+
+test('MP4 user labels and handler names can both identify supplementary audio',()=>{
+  const bytes=file(
+    tagged(track('soun','ita',{name:'Director commentary'}),box('name','Italiano')),
+    tagged(track('soun','ita',{id:2,name:'Audio Description'}),box('name','Italiano')),
+    tagged(track('soun','eng',{id:3,name:'SoundHandler'}),box('name','Audiodescrizione')),
+    tagged(track('soun','deu',{id:4,name:'SoundHandler'}),box('name','Main')));
+  assert.deepEqual(languageSummary(parseMp4Tracks(bytes)),{
+    audio:['de'],subtitles:[],forced:[],commentary:['it'],descriptive:['it','en']
+  });
+});
+
+test('MP4 never uses an unrelated scheme, malformed role, or hidden payload as a role',()=>{
+  const bytes=file(tagged(track('soun','ita'),
+    kind('description','example:unrelated'),box('free',kind('commentary')),
+    box('kind',u32(0),'urn:mpeg:dash:role:2011\0commentary'),
+    box('kind',u32(1),'urn:mpeg:dash:role:2011\0description\0'),
+    box('kind',u32(0),'urn:mpeg:dash:role:2011\0description\0other\0')));
+  assert.deepEqual(languageSummary(parseMp4Tracks(bytes)),{
+    audio:['it'],subtitles:[],forced:[],commentary:[]
+  });
 });
 
 test('Movie duration uses mvhd timescale and v0 or full 64-bit v1 ticks',()=>{

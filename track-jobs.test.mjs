@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker,{sourceCatalog} from './index.mjs';
-import {candidate,processJob,loadTracks} from './track-jobs.mjs';
+import {candidate,createJob,processJob,loadTracks} from './track-jobs.mjs';
 
 const env={...Object.fromEntries(sourceCatalog().publicSources.map(x=>['ENABLE_'+x.name.toUpperCase(),'false'])),
   ENABLE_TRACK_PROBE:'true',TORBOX_SEARCH_API_KEY:'fake-tb-access',DEEPSEARCH_TOKEN:'test',
@@ -108,13 +108,43 @@ test('a file read supersedes a community report and an expired record is ignored
   const summary={audio:['it'],subtitles:[],forced:[],commentary:[]};
   const initial=[{...row,origin:'community',summary,until:Date.now()+10000},
     {...row,hash:hashes[4],origin:'file',summary,until:Date.now()-1}];
-  await processJob({id:'tt1234567:1:1',type:'series',rows:[row],initial},config,async()=>({}),()=>true);
+  const job=createJob('series','tt1234567:1:1',[row],[],{hits:new Map(),recent:[]});
+  await processJob({...job,initial},config,async()=>({}),()=>true);
   const cached=await loadTracks(config,'series','tt1234567:1:1');
   assert.equal(cached.hits.size,1);
   assert.equal(cached.hits.get(row.hash).origin,'file');
   assert.deepEqual(cached.hits.get(row.hash).summary.audio,['de']);
   assert.ok(storage.size);
   assert.equal((await loadTracks(config,'series','tt1234567:1:2')).hits.size,0);
+});
+test('descriptive-only results round-trip through the queue and cache with strict language codes',async t=>{
+  const {config,storage}=fixture(t,[[]]);
+  const id='tt1234567:1:1',type='series';
+  const rows=hashes.slice(0,5).map(hash=>({hash,public:false}));
+  const codes=[['it'],'it',['Italiano'],[['it']],Array(129).fill('en')];
+  const streams=rows.map(({hash},i)=>({infoHash:hash,behaviorHints:{
+    deepSearchTrackSource:'file',
+    deepSearchTracks:{audio:[],subtitles:[],forced:[],commentary:[],descriptive:codes[i]}
+  }}));
+  const job=createJob(type,id,rows,streams,{hits:new Map(),recent:[]});
+  await processJob(job,config,async()=>({}),()=>true);
+  const saved=await loadTracks(config,type,id);
+  assert.equal(saved.hits.size,1);
+  assert.deepEqual(saved.hits.get(rows[0].hash).summary,streams[0].behaviorHints.deepSearchTracks);
+  assert.match([...storage.keys()][0],/^tracks-v3-[a-f0-9]{64}$/);
+});
+test('a pending v2 job reuses candidates but cannot restore its old audio classification',async t=>{
+  const {config,storage,calls}=fixture(t,[[items[3]]]);
+  const id='tt1234567:1:1',type='series',row={hash:items[3].hash};
+  const summary={audio:['it'],subtitles:[],forced:[],commentary:[]};
+  const initial=[{...row,origin:'file',summary,until:Date.now()+10000}];
+  await processJob({id,type,rows:[row],initial},config,async()=>({}),()=>true);
+  assert.equal(calls.filter(u=>u.href===link).length,1);
+  assert.deepEqual((await loadTracks(config,type,id)).hits.get(row.hash).summary.audio,['de']);
+  const [key]=storage.keys();
+  storage.delete(key);
+  storage.set(key.replace('tracks-v3-','tracks-v2-'),JSON.stringify({hits:initial}));
+  assert.equal((await loadTracks(config,type,id)).hits.size,0);
 });
 test('community lookup failures leave available file tags intact',async t=>{
   const {config,request,run}=fixture(t,[[items[7]]]);
@@ -128,7 +158,6 @@ test('the 160th candidate survives both queue groups and the cached update',asyn
   const batch=Array.from({length:160},(_,i)=>({hash:(i+101).toString(16).padStart(40,'0'),public:true}));
   const last={...items[1],hash:batch[159].hash};
   const {config,jobs,run}=fixture(t,[[last]]);
-  const {createJob}=await import('./track-jobs.mjs');
   const job=createJob('series','tt1234567:1:1',batch,[],{hits:new Map(),recent:[]});
   assert.equal(job.rows.length,80);
   assert.equal(job.tail.length,80);

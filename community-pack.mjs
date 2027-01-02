@@ -78,7 +78,8 @@ function parseTracks(list) {
     const tag = t.language?.trim().toLowerCase().replace(/_/g,'-') || 'und';
     const language = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/.test(tag) ? tag : 'und';
     out.push({type:t.type, language, name:t.title || '',
-      forced:t.forced === true, commentary:t.commentary === true});
+      forced:t.forced === true, commentary:t.commentary === true,
+      ...(t.type==='audio' && t.visualImpaired === true && {visualImpaired:true})});
   }
   return out;
 }

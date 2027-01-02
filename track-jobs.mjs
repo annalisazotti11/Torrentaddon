@@ -14,11 +14,16 @@ export const background=env=>Boolean(tracksEnabled(env)&&env.TRACK_CACHE&&env.TR
 export function candidate({hash,fileIdx,sources}){
   return {hash,...(fileIdx!==undefined?{fileIdx}:{}),public:[...sources].some(s=>publicSources.has(s))};
 }
+// v2 could store a commentary or audio description as a main dub for 30 days.
+// Recheck on demand without touching the old keys or any unrelated KV data.
+const trackSchema=3;
 const fields=['audio','subtitles','forced','commentary'];
+const validCodes=a=>Array.isArray(a)&&a.length<=128&&a.every(c=>typeof c==='string'&&/^[a-z]{2,3}$/.test(c));
 function validSummary(s) {
-  return s&&fields.every(k=>Array.isArray(s[k])&&s[k].length<=128&&s[k].every(c=>/^[a-z]{2,3}$/.test(c)))&&
+  return s&&fields.every(k=>validCodes(s[k]))&&
+    (s.descriptive===undefined||validCodes(s.descriptive))&&
     (s.durationSeconds===undefined||!!fileSeconds(s.durationSeconds))&&
-    (fields.some(k=>s[k].length)||!!fileSeconds(s.durationSeconds));
+    (fields.some(k=>s[k].length)||!!s.descriptive?.length||!!fileSeconds(s.durationSeconds));
 }
 function merge(map,items){
   for(const item of items||[]){
@@ -36,7 +41,7 @@ function record({hash,fileIdx},summary,origin){
 }
 async function storageKey(type,id){
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(type+'/'+id));
-  return 'tracks-v2-'+Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  return 'tracks-v'+trackSchema+'-'+Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
 }
 export async function loadTracks(env,type,id){
   const empty={hits:new Map(),state:'cold',recent:[]};
@@ -59,7 +64,7 @@ export function createJob(type,id,candidates,streams,saved){
     return old?.origin==='file'&&old.fileIdx===r.fileIdx||saved.recent.includes(r.hash);
   });
   if(complete&&!initial.length)return null;
-  return {type,id,rows:rows.slice(0,80),tail:rows.slice(80),initial};
+  return {type,id,rows:rows.slice(0,80),tail:rows.slice(80),initial,trackSchema};
 }
 
 // Only consider public indexer hashes that passed the local membership check.
@@ -109,7 +114,8 @@ export async function processJob(job,env,getTarget,verifyRelease){
   const [saved,target]=await Promise.all([loadTracks(env,type,id),getTarget(type,id,env)]);
   if(!target)throw new Error('metadata unavailable');
   const match=title=>verifyRelease({title},target,env.REQUIRE_YEAR!=='false');
-  const hits=merge(saved.hits,job.initial);
+  // An older queued task can still supply candidates, never stale audio roles.
+  const hits=job.trackSchema===trackSchema?merge(saved.hits,job.initial):saved.hits;
   const known=r=>{const h=hits.get(r.hash);return h?.fileIdx===r.fileIdx?h?.origin:null;};
   const missing=rows.filter(r=>known(r)!=='file');
   const remote=missing.filter(r=>r.public&&known(r)!=='community');
@@ -162,10 +168,10 @@ export async function processJob(job,env,getTarget,verifyRelease){
     recent:more||partial||overall==='unavailable'?[]:recent,hits:records};
   if(next.length){
     const [todo,start,previous]=next;
-    await env.TRACK_JOBS.send({type,id,rows:todo,initial:records,offset:start,previous,
+    await env.TRACK_JOBS.send({type,id,rows:todo,initial:records,trackSchema,offset:start,previous,
       recent,communityState:state,firstState:job.firstState,tail,partial},{delaySeconds:5});
   }else if(tail.length){
-    await env.TRACK_JOBS.send({type,id,rows:tail,initial:records,recent,
+    await env.TRACK_JOBS.send({type,id,rows:tail,initial:records,trackSchema,recent,
       firstState:state,partial},{delaySeconds:5});
   }
   await env.TRACK_CACHE.put(await storageKey(type,id),JSON.stringify(update),{expirationTtl:records.length?2592000:900});

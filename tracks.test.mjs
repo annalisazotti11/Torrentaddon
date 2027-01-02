@@ -87,6 +87,41 @@ test('track tags stay separate from commentary, forced signs, disabled and exter
   assert.doesNotMatch(labels.text,/🇮🇹|Sub IT/);
   assert.equal(labels.indexer,'Test · Sub EN');
 });
+test('descriptive audio stays visible without promising a regular dub or generating a flag',()=>{
+  const asAudio=name=>({type:'audio',language:'ita',name});
+  for(const name of ['Audiodescrizione','Audio_descritto','Audio.descrittivo','Audio-Description',
+    'Italiano (AD)','Italiano [ad]','English Descriptive Audio','Per non vedenti','DVS','Visually impaired']){
+    const info=languageSummary([
+      asAudio(name),asAudio('Commento del regista'),
+      {type:'audio',language:'eng',name:'Original'},
+      {type:'subtitle',language:'ita',name:'Italiano SDH'}
+    ],2700);
+    assert.deepEqual(info,{
+      audio:['en'],subtitles:['it'],forced:[],commentary:['it'],descriptive:['it'],durationSeconds:2700
+    },name);
+    assert.deepEqual(trackLabels(info,'Test'),{
+      text:'Audio EN · Sub IT · AD IT · Commento IT 🇬🇧',indexer:'Test · Sub IT'
+    });
+  }
+});
+test('separate main audio survives accessible alternatives, commentary and unknown language tags',()=>{
+  const summary=languageSummary([
+    {type:'audio',language:'ita',name:'Italiano ad alta qualità'},
+    {type:'audio',language:'ita',visualImpaired:true},
+    {type:'audio',language:'ita',name:'AD'},
+    {type:'audio',language:'eng',name:'No padding'},
+    {type:'audio',language:'eng',visualImpaired:true,commentary:true},
+    {type:'audio',language:'fra',visualImpaired:true,disabled:true},
+    {type:'audio',language:'deu',name:'Audiodescrizione',external:true},
+    {type:'audio',name:'English Audio Description'}
+  ]);
+  assert.deepEqual(summary,{
+    audio:['it','en'],subtitles:[],forced:[],commentary:['en'],descriptive:['it','und']
+  });
+  assert.match(trackLabels(summary).text,/🇮🇹🇬🇧/);
+  const ad=languageSummary([{type:'audio',language:'ita',visualImpaired:true}]);
+  assert.equal(trackLabels(ad).text,'Audio — · AD IT');
+});
 test('recover explicit language names and regional tags, never infer from a name alone',()=>{
   const summary=languageSummary([
     {type:'audio',language:'Italiano'},

@@ -11,7 +11,7 @@ import {providerFetch} from './provider-http.mjs';
 import {candidate,background,loadTracks,createJob,processJob} from './track-jobs.mjs';
 import {beginInspection,tracksEnabled,trackLabels,episodeCodes} from './tracks.mjs';
 export const manifest = Object.freeze({
-  id: 'org.deepsearch.personale', version: '1.9.1',
+  id: 'org.deepsearch.personale', version: '1.10.0',
   name: 'DeepSearch Personale',
   description: 'Ricerca unificata di film ed episodi per AIOStreams, con varianti italiane e inglesi e rimozione dei duplicati.',
   resources: ['stream','subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: []
@@ -1213,41 +1213,58 @@ export function titleVariants(name,type,year) {
   return unique(values);
 }
 
-// The same release may come from several indexes. Keep the highest ranked
-// filename, a known file selection and the maximum (not sum) of reported seeds.
+// Sources and seed counts belong to the torrent. Keep the metadata for each
+// selected file separate, even when a higher-ranked report omits the index.
 function rankedReleases(entries,target,env) {
   const found=new Map();
   const richness=value=>Number(value.includes('ITA?'))+Number(value.includes('ENG?'));
+  const better=(a,b)=>a.score>b.score || (a.score===b.score && richness(a.tags)>richness(b.tags));
   for(const item of entries){
     if (!item || !/^[a-f0-9]{40}$/i.test(item.hash||'') || /^0+$/.test(item.hash)) continue;
+    if(item.fileIdx!==undefined&&(!Number.isSafeInteger(item.fileIdx)||item.fileIdx<0))continue;
     const matched=verifyRelease(item,target,env.REQUIRE_YEAR!=='false');
     if(!matched)continue;
     const hash=item.hash.toLowerCase();
-    const prev=found.get(hash);
-    const score=rank(item);
-    const tags=langTags(matched.remainder);
-    // At equal quality prefer a filename with explicit language metadata.
-    // Never concatenate conflicting language claims from different indexes.
-    const keepPrevious=prev && (prev.score>score || (prev.score===score && richness(prev.tags)>=richness(tags)));
-    const row=keepPrevious ? prev : {...item,hash,score,tags};
-    const sources=prev?.sources||new Set();
-    if(item.source)sources.add(item.source);
-    const seeders=Math.max(prev?.seeders||0,item.seeders||0);
-    const merged={...row,sources,seeders,size:row.size||prev?.size||item.size,
-      fileIdx:row.fileIdx??prev?.fileIdx??item.fileIdx};
-    if(prev&&prev.fileIdx===item.fileIdx){
-      const seconds=fileSeconds(prev.durationSeconds)??fileSeconds(item.durationSeconds);
+    const group=found.get(hash)??{files:new Map(),sources:new Set(),seeders:0};
+    if(item.source)group.sources.add(item.source);
+    group.seeders=Math.max(group.seeders,item.seeders||0);
+    const prev=group.files.get(item.fileIdx);
+    const row={...item,hash,score:rank(item),tags:langTags(matched.remainder)};
+    const [merged,other]=prev&&!better(row,prev)?[prev,row]:[row,prev];
+    if(other){
+      merged.size=merged.size||other.size;
+      const seconds=fileSeconds(merged.durationSeconds)??fileSeconds(other.durationSeconds);
       if(seconds)merged.durationSeconds=seconds;
     }
-    merged.score=rank(merged);
-    found.set(hash,merged);
+    group.files.set(item.fileIdx,merged);
+    found.set(hash,group);
   }
-  return [...found.values()].sort((a,b)=>b.score-a.score);
+  const releases=[];
+  for(const {files,sources,seeders} of found.values()){
+    let best;
+    for(const row of files.values()){
+      if(row.fileIdx===undefined&&files.size>1)continue;
+      if(!best||better(row,best))best=row;
+    }
+    const release={...best,sources,seeders};
+    release.score=rank(release);
+    releases.push(release);
+  }
+  return releases.sort((a,b)=>b.score-a.score);
 }
 
 function inspectedSummary(row,inspection) {
   const hit=inspection?.results?.get(row.hash);
   return hit&&(!hit.multi||row.fileIdx===undefined||row.fileIdx===hit.fileId)?hit.summary:null;
+}
+
+// An unidentified main track is not proof of the language in a filename.
+// Keep that hint only if it cannot be explained by another measured role.
+function allowAudioHint(summary,code) {
+  if(!summary)return true;
+  const {audio=[]}=summary;
+  if(audio.length&&!audio.includes('und'))return false;
+  return !['subtitles','forced','commentary','descriptive'].some(k=>summary[k]?.includes(code));
 }
 
 function selectReleases(rows,target,env,knownTracks,inspection,reference) {
@@ -1264,7 +1281,7 @@ function selectReleases(rows,target,env,knownTracks,inspection,reference) {
       continue;
     }
     all.push(row);
-    if(summary?.audio?.length)measured.set(row,summary.audio);
+    if(summary)measured.set(row,summary);
   }
   // Reserve room for IT, EN and compact IT editions before AIO applies profile filters.
   const selected=new Set();
@@ -1277,14 +1294,14 @@ function selectReleases(rows,target,env,knownTracks,inspection,reference) {
   // A file with known Italian audio should not be lost before enrichment
   // just because its name is unlabelled or an index incorrectly says ENG.
   const speaks=(row,code,hint)=>{
-    const audio=measured.get(row);
-    if(audio?.includes(code))return true;
-    return (!audio||audio.includes('und'))&&row.tags.includes(hint);
+    const summary=measured.get(row);
+    if(summary?.audio?.includes(code))return true;
+    return allowAudioHint(summary,code)&&row.tags.includes(hint);
   };
   const ita=row=>speaks(row,'it','ITA?');
   const bytes=target.type==='movie'?5e9:2.2e9;
-  const prefer=code=>measured.size?all.filter(row=>measured.get(row)?.includes(code))
-    .concat(all.filter(row=>!measured.get(row)?.includes(code))):all;
+  const prefer=code=>measured.size?all.filter(row=>measured.get(row)?.audio?.includes(code))
+    .concat(all.filter(row=>!measured.get(row)?.audio?.includes(code))):all;
   const preferred=prefer('it');
   reserve(ita,Math.ceil(cap/4),preferred);
   reserve(row=>ita(row)&&row.size>0&&row.size<=bytes,Math.ceil(cap/5),preferred);
@@ -1322,10 +1339,15 @@ async function collectEntries(checks,deadline,onBatch) {
 // AIO Custom combines language flags with the parsed filename. Strip conflicting
 // language hints only in the release suffix, never in the title or actual file.
 function audioFilename(title,summary) {
-  const start=title.replace(/_/g,' ').search(/\b(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}|(?:19|20)\d{2}|(?:2160|1080|720|480)p)\b/i);
-  if(start<0||!summary.audio.length||summary.audio.includes('und'))return title;
-  const suffix=title.slice(start)
-    .replace(/(?<![a-z0-9])(?:ita(?:lian[oai]?)?|eng(?:lish)?|inglese|multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'')
+  const start=title.replace(/_/g,' ').search(/\b(?:s\d{1,2}[ .-]*(?:e|ep|episode|episodio)[ .-]*\d{1,3}|\d{1,2}x\d{1,3}|(?:stagione|season)[ .-]*\d{1,2}|(?:19|20)\d{2}|(?:2160|1080|720|480)p)\b/i);
+  if(start<0)return title;
+  const it=allowAudioHint(summary,'it'),en=allowAudioHint(summary,'en');
+  if(it&&en)return title;
+  let suffix=title.slice(start);
+  if(!it)suffix=suffix.replace(/🇮🇹|(?<![a-z0-9])it(?:a(?:lian[oai]?)?)?(?![a-z0-9])/gi,'');
+  if(!en)suffix=suffix.replace(/🇬🇧|🇺🇸|(?<![a-z0-9])(?:en(?:g(?:lish)?)?|inglese)(?![a-z0-9])/gi,'');
+  if(!it&&!en)suffix=suffix.replace(/(?<![a-z0-9])(?:multi(?:audio|\d+)?|dual(?:[ ._-]*audio)?|sub(?:s|titles?)?|sottotitol[io])(?![a-z0-9])/gi,'');
+  suffix=suffix
     .replace(/([_ .])[_ .]+/g,'$1').replace(/[ ._-]+$/,'');
   return title.slice(0,start)+suffix;
 }

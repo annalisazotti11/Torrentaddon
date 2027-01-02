@@ -21,39 +21,48 @@ const langCodes={
 };
 const flags={it:'🇮🇹',en:'🇬🇧',de:'🇩🇪',fr:'🇫🇷',es:'🇪🇸',pt:'🇵🇹',ja:'🇯🇵',ko:'🇰🇷',zh:'🇨🇳',ru:'🇷🇺',uk:'🇺🇦',ar:'🇸🇦',hi:'🇮🇳',pl:'🇵🇱',nl:'🇳🇱',tr:'🇹🇷',sv:'🇸🇪',da:'🇩🇰',no:'🇳🇴',fi:'🇫🇮',el:'🇬🇷',cs:'🇨🇿',hu:'🇭🇺',ro:'🇷🇴'};
 const commentaryTitle=/\b(?:commentary|commentaries|comment[oi]|commentaire[s]?|kommentar)\b/i;
+const descriptiveTitle=/\b(?:audio ?(?:descriptions?|described|descriptive|descrizion[ei]|descritt[oa]|descrittiv[oa])|described (?:audio|video)|descriptive audio|visually impaired|non vedenti|ipovedenti|DVS)\b/i;
+// In Italian, a lower-case "ad" amid ordinary words is also a preposition.
+const descriptionAbbreviation=/\bAD\b|\bad[)\]]?$/;
 const partialTitle=/\b(?:forced|forzat[ioae]|signs?\s*(?:&|and|\+|\/)\s*songs?|(?:signs?|songs?|cartelli) only|solo (?:cartelli|scritte|canzoni)|(?:cartelli|scritte) (?:e|&) canzoni)\b/i;
 export function languageSummary(tracks,duration=tracks?.durationSeconds) {
   if (!Array.isArray(tracks)) return null;
-  const audio=new Set(), subtitles=new Set(), forced=new Set(), commentary=new Set();
+  const audio=new Set(), subtitles=new Set(), forced=new Set(), commentary=new Set(), descriptive=new Set();
   for(const t of tracks){
     if(!t||t.disabled||t.enabled===false||t.external||t.is_external||t.isExternal)continue;
     // A name can qualify a track (commentary, signs only), never supply its language.
     const raw=String(t.language||'und').trim().toLowerCase().split(/[-_]/)[0];
     const code=Object.hasOwn(langCodes,raw)?langCodes[raw]:/^[a-z]{2,3}$/.test(raw)?raw:'und';
-    const name=String(t.name||'').replace(/[._\s-]+/g,' ');
-    const isCommentary=t.commentary||commentaryTitle.test(name);
+    // An MP4 user label can hide a role that is only present in the handler.
+    const names=[t.name,t.handlerName].filter(Boolean).map(n=>String(n).replace(/[._\s-]+/g,' ').trim());
+    const isCommentary=t.commentary||names.some(n=>commentaryTitle.test(n));
     if(t.type==='subtitle'){
       if(isCommentary)continue;
-      const partial=t.forced||partialTitle.test(name.replace(/\b(?:non|not) (?:forced|forzat[ioae])\b/gi,''));
+      const partial=t.forced||names.some(n=>partialTitle.test(n.replace(/\b(?:non|not) (?:forced|forzat[ioae])\b/gi,'')));
       (partial?forced:subtitles).add(code);
     }else if(t.type==='audio'){
-      (isCommentary?commentary:audio).add(code);
+      if(isCommentary)commentary.add(code);
+      else if(t.visualImpaired||names.some(n=>descriptiveTitle.test(n)||descriptionAbbreviation.test(n)))descriptive.add(code);
+      else audio.add(code);
     }
   }
   return {audio:[...audio],subtitles:[...subtitles],forced:[...forced],commentary:[...commentary],
+    ...(descriptive.size?{descriptive:[...descriptive]}:{}),
     ...(fileSeconds(duration)?{durationSeconds:duration}:{})};
 }
 // Do not turn a subtitle into a dub. AIOStreams' Custom parser imports flags
 // as AUDIO only. The indexer label lets the SEL filter recognise non-forced subs.
 export function trackLabels(summary,source) {
-  const {audio,subtitles,forced}=summary;
+  const {audio,subtitles,forced,commentary=[],descriptive=[]}=summary;
   const codes=a=>a.map(c=>c.toUpperCase()).join('/');
   const parts=['Audio '+(codes(audio)||'—')];
   if(subtitles.length)parts.push('Sub '+codes(subtitles));
   if(forced.length)parts.push('Forced '+codes(forced));
+  if(descriptive.length)parts.push('AD '+codes(descriptive));
+  if(commentary.length)parts.push('Commento '+codes(commentary));
   const indexer=[source||'DeepSearch'];
   for(const code of ['it','en'])if(subtitles.includes(code))indexer.push('Sub '+code.toUpperCase());
-  return {text:parts.join(' · ')+' '+audio.map(c=>flags[c]).filter(Boolean).join(''),
+  return {text:(parts.join(' · ')+' '+audio.map(c=>flags[c]).filter(Boolean).join('')).trim(),
     indexer:indexer.join(' · ')};
 }
 

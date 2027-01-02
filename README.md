@@ -10,6 +10,14 @@ Addon per **stream e sottotitoli**, non altera Home, cataloghi o AIOMetadata. Ac
 - Qualità: tag 4K/1080p/720p, bitrate/qualità e priorità più avanzate vanno impostate in AiOStreams.
 - Niente scraper di siti arbitrari: solo API documentate; per altri indexer va realizzato un adattatore.
 
+## Identità del file e ruolo delle tracce dalla 1.10
+
+Quando più fonti segnalano lo stesso torrent, il risultato con indice del file esplicito ha la precedenza sulla voce generica. La durata e le dimensioni si possono integrare soltanto tra segnalazioni dello stesso indice. Le fonti e il numero massimo di seed restano comuni. Così un titolo generico con etichetta 4K non può nascondere la durata incompatibile del file effettivo. Il limite resta un risultato per hash. Senza indice non è sempre possibile distinguere le varianti.
+
+DeepSearch separa dai doppiaggi le tracce di commento e di audiodescrizione riconoscibili nei metadati MKV, MP4 e Community. Nella descrizione «AD IT» indica l’audiodescrizione italiana e «Commento IT» la traccia di commento. Se la lingua dell’audio principale è ignota, una lingua già individuata solo nei sottotitoli o in una traccia accessoria non guadagna un posto riservato in base al nome. La pulizia degli indizi nel nome trasmesso ad AIOStreams lascia invariato il file originale. Le etichette con punto interrogativo restano ipotesi e non c’è analisi del parlato.
+
+Le verifiche vengono rinnovate a richiesta nello spazio tracks-v3. I messaggi precedenti conservano i candidati senza importare le vecchie classificazioni. Nessun servizio o segreto aggiuntivo. Eseguire i test con `node --test`.
+
 ## Audio verificato e file corretti dalla 1.9.1
 
 Prima di limitare il numero di candidati, DeepSearch considera anche le tracce appena lette nella libreria. Così un file con audio italiano disponibile, ma privo di etichette nel nome, può rientrare tra le proposte anche dopo 160 risultati di qualità superiore in un'altra lingua. I soli sottotitoli italiani non valgono come doppiaggio. Il controllo riutilizza le verifiche avviate durante la ricerca e mantiene sia il limite delle letture dirette sia quello dei risultati in coda.

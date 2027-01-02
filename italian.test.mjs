@@ -76,6 +76,32 @@ test('one audio classifier for the Italian adapter and candidate ranking, includ
   }
 });
 
+test('a specific track role qualifies the adjacent language, not a separate dub',()=>{
+  const tags=suffix=>aggregate([{title:'Film.Test.2020.1080p.'+suffix,hash:infoHash}],movie)[0].tags;
+  for(const role of ['Audio Description','Director Commentary','Closed Captions','SRT',
+    "Director's Commentary",'Audio Commentary','Audiodescrizione','Audio-descrizione',
+    'Descrizione audio','Commento del regista','Commento audio','Sottotitoli per non udenti',
+    'Didascalie','CC','SDH','WebVTT','PGS','ASS']){
+    assert.equal(tags('ENG ITA '+role),'ENG?',role);
+    assert.equal(tags('ITA ENG '+role),'ITA?',role);
+    assert.equal(tags('Italiano '+role),'audio non verificato',role);
+    assert.equal(tags(role+' in Italiano'),'audio non verificato',role);
+    assert.equal(tags('ENG '+role+' ITA'),'ENG?',role);
+    assert.equal(tags(role+' ITA Audio ENG'),'ENG?',role);
+    assert.deepEqual(parse([sample('Film.Test.2020.1080p.ENG ITA '+role)]),[],role);
+  }
+});
+
+test('dual audio remains eligible when a special track has a separate label',()=>{
+  for(const suffix of ['ITA.ENG.Audio.5.1',"ITA.ENG.Director's.Cut",'Audio.Italiano.e.Inglese',
+    'ITA.ENG.AAC.ITA.Audio.Description','ENG.ITA.AC3.ENG.Director.Commentary',
+    'Audio.ITA.ENG.Closed.Captions.in.Italiano','ENG.ITA.Sub.ITA.SRT']){
+    const title='Film.Test.2020.1080p.'+suffix;
+    assert.equal(aggregate([{title,hash:infoHash}],movie)[0].tags,'ITA?+ENG?',suffix);
+    assert.equal(parse([sample(title)]).length,Number(!suffix.endsWith('.SRT')),suffix);
+  }
+});
+
 test('an explicit Italian dub keeps its reserved place ahead of an Italian subtitle list',()=>{
   const title='Film.Test.2020.';
   const rows=['2160p.REMUX.ENG.SUB.FRA.ITA','1080p.ITA.SUB.ENG'].map((suffix,n)=>({

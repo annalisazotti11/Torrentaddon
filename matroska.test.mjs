@@ -50,6 +50,22 @@ test('Do not infer missing languages from a title, a track name, or EBML default
   assert.deepEqual(parse(file(sub(el('b9', Buffer.of(0))))), []);
 });
 
+test('Matroska keeps commentary and visual accessibility flags separate from hearing support', () => {
+  const flag=id=>el(id,Buffer.of(1));
+  const rows=parse(file(
+    audio(tag('ita'),flag('55ac')),audio(flag('55af'),tag('eng')),
+    sub(tag('ita'),flag('55af')),sub(tag('eng'),flag('55ab')),
+    audio(tag('ita'),el('55af',Buffer.of(0)),el('55ac',Buffer.of(0)),flag('55ab'))));
+  assert.deepEqual(rows.map(t=>[t.type,!!t.commentary,!!t.visualImpaired]),[
+    ['audio',false,true],['audio',true,false],['subtitle',true,false],
+    ['subtitle',false,false],['audio',false,false]
+  ]);
+  for (const id of ['55ac','55af']) {
+    assert.equal(parse(file(audio(flag(id),flag(id)))),null);
+    assert.equal(parse(file(audio(el(id,Buffer.of(2))))),null);
+  }
+});
+
 test('Accept a complete Tracks table in the prefix of a large file but reject every earlier cut', () => {
   const prefix = join(header(), hex('185380670100000300000000'),
     el('114d9b74', hex('0000')), el('ec', Buffer.alloc(150)),

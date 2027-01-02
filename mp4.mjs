@@ -82,6 +82,19 @@ function extractTracks(v, moov, read, sparse=false) {
     return decoder.decode(read(p, Math.min(box.end,p+256))).split('\0',1)[0]
       .replace(/[\x00-\x1f\x7f]/g,' ').trim();
   }
+  // A track-level KindBox is a FullBox containing two NUL-terminated
+  // strings. Never interpret a value from a different role scheme.
+  function dashRoles(boxes) {
+    const roles = new Set();
+    for (const box of boxes) {
+      if (box.type!=='kind' || box.end-box.start<6 || box.end-box.start>128 ||
+          v.getUint32(box.start)!==0) continue;
+      const fields=decoder.decode(read(box.start+4,box.end)).split('\0');
+      if (fields.length===3 && fields[0]==='urn:mpeg:dash:role:2011' && fields[2]==='')
+        roles.add(fields[1]);
+    }
+    return roles;
+  }
   function lang(media) {
     const mdhd = one(media,'mdhd'), elng = one(media,'elng');
     let code = 'und';
@@ -144,12 +157,18 @@ function extractTracks(v, moov, read, sparse=false) {
     // Generic QuickTime text tracks are often chapter labels or metadata.
     if (handler==='text' && !['tx3g','wvtt','stpp'].includes(codec)) continue;
     const udta = one(parts,'udta');
-    const name = (udta && text(one(children(udta),'name'))) || text(h,24);
+    const metadata = udta ? children(udta) : [];
+    const handlerName = text(h,24);
+    const name = text(one(metadata,'name')) || handlerName;
+    const roles = dashRoles(metadata);
     // tx3g display flag 0x80000000 marks *all* cues as forced. A track
     // with only some forced cues (0x40000000) can still be full subtitles.
-    const forced = type==='subtitle' && entries.length>0 && entries.every(e=>
-      e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000));
-    found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled}});
+    const forced = type==='subtitle' && (roles.has('forced-subtitle') || (entries.length>0 && entries.every(e=>
+      e.type==='tx3g' && e.end-e.start>=12 && !!(v.getUint32(e.start+8)&0x80000000))));
+    found.push({id, track:{type,language:lang(media),name,codec,forced,default:enabled,
+      ...(handlerName && handlerName!==name && {handlerName}),
+      ...(roles.has('commentary') && {commentary:true}),
+      ...(type==='audio' && roles.has('description') && {visualImpaired:true})}});
   }
   const rows = found.filter(x=>!chapters.has(x.id)).map(x=>x.track);
   // A fragmented movie can have an mvhd covering only the first fragment.

@@ -39,6 +39,17 @@ test('only embedded, active audio and subtitles with explicit tags carry languag
   ]);
 });
 
+test('keeps the visual accessibility marker on described community audio only',()=>{
+  const [file]=unpack(make([
+    {type:'audio',language:'ita',visualImpaired:true},
+    {type:'audio',language:'eng',visualImpaired:false},
+    {type:'audio',language:'deu',hearingImpaired:true},
+    {type:'subtitle',language:'ita',visualImpaired:true}
+  ]));
+  assert.deepEqual(file.tracks.map(t=>t.visualImpaired),[true,undefined,undefined,undefined]);
+  assert.equal(unpack(make([{type:'audio',language:'ita',visualImpaired:'true'}])),null);
+});
+
 test('rejects malformed or ambiguous packs without assigning another file’s tracks',()=>{
   const audio={type:'audio',language:'ita'};
   const valid=make([audio]);
